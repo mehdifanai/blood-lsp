@@ -1,0 +1,37 @@
+namespace blood_lsp_wasm
+
+/// Zero-import WASM C-ABI entrypoint for LSP 3.17 `Content-Length` framed dispatch.
+/// Input: UTF-8 slice containing one or more `Content-Length: N\r\n\r\n<json>` frames.
+/// Output: writes `Content-Length` framed replies into `out` and returns bytes written
+/// (or negative required byte count if `out` is too small).
+@export("lsp_dispatch")
+pub fn lsp_dispatch(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(1024)
+    blood_lsp.dispatch_lsp_stream_bytes(input, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Zero-import WASM C-ABI entrypoint for UTF-16 incremental document edit debugging.
+/// Input JSON: `{"text":"...","edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"..."}]}`
+/// Output JSON: updated text, UTF-8/UTF-16 byte math per edit step, and live diagnostics.
+/// Returns bytes written, or negative required byte count if `out` is too small.
+@export("lsp_apply_edits")
+pub fn lsp_apply_edits(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(1024)
+    blood_lsp.apply_edits_json(input, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}

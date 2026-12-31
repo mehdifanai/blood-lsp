@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  blood-check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+      - name: Install Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.28
+          if [ -x "$HOME/.blood/bin/blood" ]; then
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          elif [ -x "$HOME/.local/bin/blood" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            echo "blood binary not found after install.sh" >&2
+            exit 1
+          fi
+      - name: Check, test, and build native LSP server
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood test
+          blood build --release --opt 3 --lto full -o bench/lsp_server_blood examples/lsp_server.blood
+          test -x bench/lsp_server_blood
+      - name: Rebuild zero-import WASM from source (Linux LLVM wasm32)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_lsp_ci.wasm"
+          node bench/verify_wasm.mjs "$RUNNER_TEMP/blood_lsp_ci.wasm" 1000
+      - name: Smoke-test native Content-Length stdio LSP 3.17 server
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+          import { spawn } from "node:child_process";
+
+          function frame(obj) {
+            const s = JSON.stringify(obj);
+            return `Content-Length: ${Buffer.byteLength(s, "utf8")}\r\n\r\n${s}`;
+          }
+
+          const payload =
+            frame({ jsonrpc: "2.0", id: 1, method: "initialize", params: { capabilities: {} } }) +
+            frame({ jsonrpc: "2.0", method: "initialized", params: {} }) +
+            frame({
+              jsonrpc: "2.0",
+              method: "textDocument/didOpen",
+              params: {
+                textDocument: {
+                  uri: "file:///ci.blood",
+                  languageId: "blood",
+                  version: 1,
+                  text: 'pub fn hello() {\n    let icon = "🔥"\n    // TODO: ci check\n}\n',
+                },
+              },
+            }) +
+            frame({
+              jsonrpc: "2.0",
+              method: "textDocument/didChange",
+              params: {
+                textDocument: { uri: "file:///ci.blood", version: 2 },
+                contentChanges: [
+                  { range: { start: { line: 1, character: 16 }, end: { line: 1, character: 18 } }, text: "🚀" },
+                ],
+              },
+            }) +
+            frame({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "textDocument/documentSymbol",
+              params: { textDocument: { uri: "file:///ci.blood" } },
+            }) +
+            frame({ jsonrpc: "2.0", id: 3, method: "shutdown" }) +
+            frame({ jsonrpc: "2.0", method: "exit" });
+
+          const out = await new Promise((resolve, reject) => {
+            const proc = spawn("./bench/lsp_server_blood", [], { stdio: ["pipe", "pipe", "pipe"] });
+            const chunks = [];
+            let stderr = "";
+            proc.stdout.on("data", (d) => chunks.push(d));
+            proc.stderr.on("data", (d) => { stderr += d.toString(); });
+            proc.on("error", reject);
+            proc.on("close", (code) => {
+              if (code !== 0) reject(new Error(`lsp_server_blood exited ${code}: ${stderr}`));
+              else resolve(Buffer.concat(chunks).toString("utf8"));
+            });
+            proc.stdin.end(payload);
+          });
+
+          if (!out.includes('"textDocumentSync":2')) throw new Error("missing incremental sync capability");
+          if (!out.includes("textDocument/publishDiagnostics")) throw new Error("missing publishDiagnostics");
+          if (!out.includes('"name":"hello"')) throw new Error("missing documentSymbol result");
+          if (!out.includes('"id":3,"result":null')) throw new Error("missing shutdown ack");
+          console.log("Native stdio LSP 3.17 smoke test passed");
+          EOF
+      - name: Verify committed zero-import WASM exports & conformance
+        shell: bash
+        run: |
+          set -euo pipefail
+          node bench/verify_wasm.mjs docs/blood_lsp.wasm 1000

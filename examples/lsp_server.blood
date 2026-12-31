@@ -1,0 +1,15 @@
+namespace main
+
+/// Runnable pure-Blood LSP 3.17 stdio server (`Content-Length` framed JSON-RPC 2.0).
+/// Build & run from the package root:
+///   blood build --release --opt 3 --lto full -o lsp_server examples/lsp_server.blood
+///   ./lsp_server
+pub fn main() -> u8 {
+    provide { std.sys.Host, blood_lsp.BloodSnippetAnalyzerCap, blood_lsp.DeniedWorkspaceFsCap } {
+        try {
+            blood_lsp.serve_stdio_lsp()?
+        } catch {
+            _ => 1u8
+        }
+    }
+}

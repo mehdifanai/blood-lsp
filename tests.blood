@@ -1,0 +1,786 @@
+namespace blood_lsp
+
+// ============================================================================
+// 1. Strict LSP 3.17 Content-Length Framing Unit Tests
+// ============================================================================
+
+test "Content-Length encode and parse roundtrip with optional Content-Type and case-insensitive headers" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let framed = encode_lsp_frame(body)
+    assert framed.starts_with("Content-Length: ${body.len()}\r\n\r\n")
+
+    let parsed = parse_lsp_frame(std.bytes.of_str(framed).view_of())?
+    let ok = match parsed {
+        .Some((p, n)) => p == body && n == framed.len()
+        .None => false
+    }
+    assert ok
+
+    // Case-insensitive headers + optional Content-Type
+    let custom = "cOnTeNt-TyPe: application/vscode-jsonrpc; charset=utf-8\r\ncOnTeNt-LeNgTh:   ${body.len()}  \r\n\r\n${body}"
+    let parsed2 = parse_lsp_frame(std.bytes.of_str(custom).view_of())?
+    let ok2 = match parsed2 {
+        .Some((p, n)) => p == body && n == custom.len()
+        .None => false
+    }
+    assert ok2
+}
+
+test "LspStreamBuffer handles 1-byte chunk splits across header CRLFCRLF and UTF-8 body" {
+    let body = "{\"text\":\"café 中 🔥🚀\"}"
+    let framed = encode_lsp_frame(body)
+    let raw = std.bytes.of_str(framed)
+    let stream = new_stream_buffer()
+    let got: Vec<str> = []
+
+    let i: u64 = 0
+    while i < raw.len() {
+        stream_push_chunk(mut stream, raw.slice(i, i + 1).view_of())
+        let next = stream_try_next_frame(mut stream)?
+        if next is .Some(p) {
+            got.push(p)
+        }
+        i += 1
+    }
+    assert got.len() == 1
+    assert got[0] == body
+    assert stream_pending_bytes(stream) == 0
+}
+
+test "LspStreamBuffer handles back-to-back pipelined frames" {
+    let f1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+    let f2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}"
+    let f3 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"
+    let wire = "${encode_lsp_frame(f1)}${encode_lsp_frame(f2)}${encode_lsp_frame(f3)}"
+
+    let stream = new_stream_buffer()
+    stream_push_chunk(mut stream, std.bytes.of_str(wire).view_of())
+    let frames = stream_drain_frames(mut stream)?
+    assert frames.len() == 3
+    assert frames[0] == f1
+    assert frames[1] == f2
+    assert frames[2] == f3
+    assert stream_pending_bytes(stream) == 0
+}
+
+test "Content-Length rejects negative, missing, non-numeric, empty, and conflicting headers without trapping" {
+    let bad_inputs: Vec<str> = []
+    bad_inputs.push("Content-Length: -5\r\n\r\n{}")
+    bad_inputs.push("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}")
+    bad_inputs.push("Content-Length: 12abc\r\n\r\n{}")
+    bad_inputs.push("Content-Length: \r\n\r\n{}")
+    bad_inputs.push("Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}")
+    bad_inputs.push("MalformedHeaderWithoutColon\r\n\r\n{}")
+
+    let i: u64 = 0
+    while i < bad_inputs.len() {
+        let rejected = try {
+            let _ = parse_lsp_frame(std.bytes.of_str(bad_inputs[i]).view_of())?
+            false
+        } catch {
+            LspError.InvalidHeader { .. } => true
+            _ => false
+        }
+        assert rejected
+        i += 1
+    }
+}
+
+test "Content-Length enforces 16 MiB maximum frame cap without trapping" {
+    let over = "Content-Length: 16777217\r\n\r\n{}"
+    let too_big = try {
+        let _ = parse_lsp_frame(std.bytes.of_str(over).view_of())?
+        false
+    } catch {
+        LspError.FrameTooLarge { declared, max } => declared == 16777217 && max == MAX_FRAME_BYTES
+        _ => false
+    }
+    assert too_big
+
+    // Huge overflowing digit string also fails cleanly without integer overflow trap
+    let huge = "Content-Length: 99999999999999999999999999\r\n\r\n{}"
+    let huge_rej = try {
+        let _ = parse_lsp_frame(std.bytes.of_str(huge).view_of())?
+        false
+    } catch {
+        LspError.FrameTooLarge { .. } => true
+        _ => false
+    }
+    assert huge_rej
+}
+
+test "Content-Length rejects invalid UTF-8 payload and bare LF headers" {
+    let bare_lf = "Content-Length: 2\nContent-Type: x\r\n\r\n{}"
+    let rej_lf = try {
+        let _ = parse_lsp_frame(std.bytes.of_str(bare_lf).view_of())?
+        false
+    } catch {
+        LspError.InvalidHeader { .. } => true
+        _ => false
+    }
+    assert rej_lf
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("Content-Length: 2\r\n\r\n")
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    let rej_utf8 = try {
+        let _ = parse_lsp_frame(bad_utf8.view_of())?
+        false
+    } catch {
+        LspError.InvalidUtf8 { .. } => true
+        _ => false
+    }
+    assert rej_utf8
+}
+
+// ============================================================================
+// 2. Exact UTF-16 <-> UTF-8 Position & Incremental Document Sync Tests
+// ============================================================================
+
+test "UTF-16 <-> UTF-8 positions exact on ASCII, BMP (é, 中), and astral surrogate pairs (🔥, 🚀)" {
+    // Line 0: "a" (1B, 1u16) + "é" (2B, 1u16) + "中" (3B, 1u16) + "🔥" (4B, 2u16) + "z" (1B, 1u16)
+    // Byte offsets: a=0, é=1, 中=3, 🔥=6, z=10, \n=11
+    // UTF-16 cols:  a=0, é=1, 中=2, 🔥=3, z=5,  end=6
+    let text = "aé中🔥z\n🚀!"
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 0 }) == 0
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 1 }) == 1
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 2 }) == 3
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 3 }) == 6
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 5 }) == 10
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 6 }) == 11
+    // Line 1 starts at byte 12 ("🚀" = 4 bytes = 2 UTF-16 units, "!" at byte 16 / col 2)
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 0 }) == 12
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 2 }) == 16
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 3 }) == 17
+
+    // Inverse mapping
+    assert utf8_offset_to_utf16_pos(text, 6) == Position { line: 0, character: 3 }
+    assert utf8_offset_to_utf16_pos(text, 10) == Position { line: 0, character: 5 }
+    assert utf8_offset_to_utf16_pos(text, 12) == Position { line: 1, character: 0 }
+    assert utf8_offset_to_utf16_pos(text, 16) == Position { line: 1, character: 2 }
+    assert count_utf16_units("🔥🚀") == 4
+}
+
+test "UTF-16 position clamps safely at mid-surrogate boundary and past EOL/EOF" {
+    let text = "🔥ok\nline2"
+    // Character 1 lands strictly inside surrogate pair "🔥" -> snaps safely to byte 0 (no UTF-8 split!)
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 1 }) == 0
+    // Past EOL clamps to before '\n' (byte 6)
+    assert utf16_pos_to_utf8_offset(text, Position { line: 0, character: 999 }) == 6
+    // Past EOF line clamps to text.len()
+    assert utf16_pos_to_utf8_offset(text, Position { line: 99, character: 0 }) == text.len()
+}
+
+test "UTF-16 position supports LF, CRLF, and CR line endings" {
+    let text = "ab\r\nc🔥\rd"
+    // Line 0: "ab" (bytes 0..2), CRLF (bytes 2..4)
+    // Line 1: "c🔥" (bytes 4..9), CR (byte 9)
+    // Line 2: "d" (byte 10)
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 0 }) == 4
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 1 }) == 5
+    assert utf16_pos_to_utf8_offset(text, Position { line: 1, character: 3 }) == 9
+    assert utf16_pos_to_utf8_offset(text, Position { line: 2, character: 0 }) == 10
+    assert utf8_offset_to_utf16_pos(text, 4) == Position { line: 1, character: 0 }
+    assert utf8_offset_to_utf16_pos(text, 9) == Position { line: 1, character: 3 }
+    assert utf8_offset_to_utf16_pos(text, 10) == Position { line: 2, character: 0 }
+}
+
+test "TextDocument incremental ranged edits applied sequentially with emoji surrogate pairs" {
+    let doc = TextDocument {
+        uri: "file:///emoji.blood",
+        language_id: "blood",
+        version: 1,
+        text: "let s = \"🔥 café\"\nlet n = 1",
+    }
+    // Edit 1: replace "🔥" (line 0, UTF-16 cols 9..11) with "🚀✨" (3 UTF-16 units: 2 + 1)
+    // Edit 2: replace "café" (now shifted by +1 UTF-16 unit from 12..16 to 13..17) with "blood"
+    let edits: Vec<TextDocumentContentChangeEvent> = []
+    edits.push(TextDocumentContentChangeEvent {
+        has_range: true,
+        range: Range {
+            start: Position { line: 0, character: 9 },
+            end: Position { line: 0, character: 11 },
+        },
+        text: "🚀✨",
+    })
+    edits.push(TextDocumentContentChangeEvent {
+        has_range: true,
+        range: Range {
+            start: Position { line: 0, character: 13 },
+            end: Position { line: 0, character: 17 },
+        },
+        text: "blood",
+    })
+    let steps = apply_content_changes(mut doc, edits)?
+    assert steps.len() == 2
+    assert steps[0].start_byte == 9 && steps[0].end_byte == 13
+    assert doc.text == "let s = \"🚀✨ blood\"\nlet n = 1"
+}
+
+test "TextDocument full-document replacement and inverted range rejection" {
+    let doc = TextDocument {
+        uri: "file:///full.blood",
+        language_id: "blood",
+        version: 1,
+        text: "old content",
+    }
+    let full_changes: Vec<TextDocumentContentChangeEvent> = []
+    full_changes.push(TextDocumentContentChangeEvent {
+        has_range: false,
+        range: Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 0, character: 0 },
+        },
+        text: "new content",
+    })
+    let steps = apply_content_changes(mut doc, full_changes)?
+    assert steps[0].full_document
+    assert doc.text == "new content"
+
+    let bad: Vec<TextDocumentContentChangeEvent> = []
+    bad.push(TextDocumentContentChangeEvent {
+        has_range: true,
+        range: Range {
+            start: Position { line: 1, character: 0 },
+            end: Position { line: 0, character: 5 },
+        },
+        text: "x",
+    })
+    let rejected = try {
+        let _ = apply_content_changes(mut doc, bad)?
+        false
+    } catch {
+        LspError.InvalidParams { .. } => true
+        _ => false
+    }
+    assert rejected
+}
+
+// ============================================================================
+// 3. Built-In Pure-Blood Diagnostic & Symbol Analyzer Tests
+// ============================================================================
+
+test "Analyzer detects trailing whitespace (Hint), TODO/FIXME (Warning), and unbalanced brackets (Error)" {
+    let src = "pub fn demo() {   \n    // TODO: optimize loop\n    // FIXME: check edge case\n    let x = (1 + 2]\n"
+    let diags = analyze_diagnostics(src)
+    let has_ws = false
+    let has_todo = false
+    let has_fixme = false
+    let has_mismatch = false
+    let has_unclosed = false
+    let i: u64 = 0
+    while i < diags.len() {
+        let d = diags[i]
+        if d.code == "trailing-whitespace" && d.severity == .Hint { has_ws = true }
+        if d.code == "todo-marker" && d.severity == .Warning { has_todo = true }
+        if d.code == "fixme-marker" && d.severity == .Warning { has_fixme = true }
+        if d.code == "unbalanced-bracket" && d.severity == .Error { has_mismatch = true }
+        if d.code == "unclosed-bracket" && d.severity == .Error { has_unclosed = true }
+        i += 1
+    }
+    assert has_ws
+    assert has_todo
+    assert has_fixme
+    assert has_mismatch
+    assert has_unclosed
+}
+
+test "Analyzer ignores brackets inside string literals and line comments" {
+    let src = "pub fn clean() {\n    let s = \"([{\"\n    // unmatched ( [ {\n}\n"
+    let diags = analyze_diagnostics(src)
+    assert diags.len() == 0
+}
+
+test "Analyzer extracts fn, struct, enum, service, layer, and const symbols with UTF-16 ranges" {
+    let src = "pub const MAX: u64 = 16\npub struct Doc {\n    pub id: u64,\n}\npub service LspTransport {\n    fn read_frame() -> str\n}\npub layer StdioLspTransport: LspTransport {\n}\npub enum Status {\n    Ok,\n}\npub fn run_server() -> u8 {\n    0u8\n}\n"
+    let syms = extract_document_symbols(src)
+    assert syms.len() == 7
+    assert syms[0].name == "MAX" && syms[0].kind == .Constant
+    assert syms[1].name == "Doc" && syms[1].kind == .Struct
+    assert syms[2].name == "LspTransport" && syms[2].kind == .Interface
+    assert syms[3].name == "read_frame" && syms[3].kind == .Function
+    assert syms[4].name == "StdioLspTransport" && syms[4].kind == .Class
+    assert syms[5].name == "Status" && syms[5].kind == .Enum
+    assert syms[6].name == "run_server" && syms[6].kind == .Function
+}
+
+test "Hover resolves document symbols and Blood effect keywords" {
+    let src = "pub service AnalyzerCap {\n    fn analyze(text: str) -> u64\n}\npub fn main() needs { AnalyzerCap } {\n}\n"
+    let h_sym = hover_at_position(src, Position { line: 3, character: 24 })
+    let ok_sym = match h_sym {
+        .Some(h) => h.markdown.contains("pub service AnalyzerCap") && h.markdown.contains("service")
+        .None => false
+    }
+    assert ok_sym
+
+    let h_kw = hover_at_position(src, Position { line: 3, character: 15 })
+    let ok_kw = match h_kw {
+        .Some(h) => h.markdown.contains("needs") && h.markdown.contains("algebraic effect")
+        .None => false
+    }
+    assert ok_kw
+}
+
+test "Completion filters document symbols and Blood keywords by prefix" {
+    let src = "pub service LspTransport {}\npub fn lsp_start() {}\nlet x = lsp"
+    let items = completions_at_position(src, Position { line: 2, character: 11 })
+    assert items.len() == 1
+    assert items[0].label == "lsp_start"
+
+    let kw_items = completions_at_position("pro", Position { line: 0, character: 3 })
+    assert kw_items.len() == 1
+    assert kw_items[0].label == "provide"
+}
+
+test "Definition resolves symbol declaration location" {
+    let src = "pub fn helper() -> u64 { 1 }\npub fn main() -> u64 { helper() }\n"
+    let def = definition_at_position(src, Position { line: 1, character: 25 })
+    let ok = match def {
+        .Some(r) => r.start.line == 0 && r.start.character == 7 && r.end.character == 13
+        .None => false
+    }
+    assert ok
+}
+
+// ============================================================================
+// 4. Typed LSP 3.17 Protocol Lifecycle & Error Handling Tests
+// ============================================================================
+
+test "LSP 3.17 full lifecycle: initialize, initialized, didOpen, didChange, hover, completion, documentSymbol, definition, didClose, shutdown, exit" {
+    let srv = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        let r_init = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+        assert r_init.len() == 1
+        assert r_init[0].contains("\"textDocumentSync\":2")
+        assert r_init[0].contains("\"hoverProvider\":true")
+        assert r_init[0].contains("\"documentSymbolProvider\":true")
+        assert r_init[0].contains("\"definitionProvider\":true")
+        assert r_init[0].contains("\"completionProvider\"")
+
+        let r_inited = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+        assert r_inited.len() == 0
+
+        let r_open = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"pub fn greet() { // TODO: greet\\n    let x = \\\"🔥\\\"\\n}\\n\"}}}")
+        assert r_open.len() == 1
+        assert r_open[0].contains("\"method\":\"textDocument/publishDiagnostics\"")
+        assert r_open[0].contains("todo-marker")
+
+        // Incremental didChange removes "TODO: " and replaces "🔥" with "🚀"
+        let r_chg = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":20},\"end\":{\"line\":0,\"character\":26}},\"text\":\"done: \"},{\"range\":{\"start\":{\"line\":1,\"character\":13},\"end\":{\"line\":1,\"character\":15}},\"text\":\"🚀\"}]}}")
+        assert r_chg.len() == 1
+        assert r_chg[0].contains("\"diagnostics\":[]")
+
+        let r_sym = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\"}}}")
+        assert r_sym.len() == 1
+        assert r_sym[0].contains("\"name\":\"greet\"")
+
+        let r_hov = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\"},\"position\":{\"line\":0,\"character\":9}}}")
+        assert r_hov.len() == 1
+        assert r_hov[0].contains("pub fn greet()")
+
+        let r_cmp = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\"},\"position\":{\"line\":0,\"character\":9}}}")
+        assert r_cmp.len() == 1
+        assert r_cmp[0].contains("\"label\":\"greet\"")
+
+        let r_def = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\"},\"position\":{\"line\":0,\"character\":9}}}")
+        assert r_def.len() == 1
+        assert r_def[0].contains("\"uri\":\"file:///app.blood\"")
+
+        let r_cls = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///app.blood\"}}}")
+        assert r_cls.len() == 1
+        assert r_cls[0].contains("\"diagnostics\":[]")
+
+        let r_sd = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\"}")
+        assert r_sd.len() == 1
+        assert r_sd[0].contains("\"result\":null")
+
+        let r_ex = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        assert r_ex.len() == 0
+        assert srv.exit_requested && srv.exit_code == 0u8
+    }
+}
+
+test "LSP 3.17 pre-initialize guard (-32002), repeat initialize (-32600), and early notification drop" {
+    let srv = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        // Request before initialize -> -32002 ServerNotInitialized
+        let pre_hover = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.blood\"},\"position\":{\"line\":0,\"character\":0}}}")
+        assert pre_hover.len() == 1
+        assert pre_hover[0].contains("-32002")
+
+        let pre_sd = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+        assert pre_sd.len() == 1
+        assert pre_sd[0].contains("-32002")
+
+        // Notification other than exit before initialize -> silently dropped
+        let pre_open = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"pub fn f() { }\"}}}")
+        assert pre_open.len() == 0
+        assert !srv.documents.contains("file:///a.blood")
+
+        // First initialize succeeds
+        let ok_init = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}")
+        assert ok_init.len() == 1
+        assert ok_init[0].contains("\"textDocumentSync\":2")
+
+        // Repeat initialize after already initialized -> -32600 InvalidRequest
+        let dup_init = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{}}")
+        assert dup_init.len() == 1
+        assert dup_init[0].contains("-32600")
+    }
+}
+
+test "LSP 3.17 post-shutdown requests return -32600 and unshut exit sets exit_code 1" {
+    let srv1 = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        let _ = dispatch_lsp_message(mut srv1, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}")
+        let _ = dispatch_lsp_message(mut srv1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}")
+        let after = dispatch_lsp_message(mut srv1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{}}")
+        assert after.len() == 1
+        assert after[0].contains("-32600")
+    }
+
+    let srv2 = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        let _ = dispatch_lsp_message(mut srv2, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        assert srv2.exit_requested && srv2.exit_code == 1u8
+    }
+}
+
+test "LSP 3.17 $/cancelRequest tracks int and string request ids silently" {
+    let srv = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        let _ = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}")
+        let r1 = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":42}}")
+        let r2 = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\"req-abc\"}}")
+        assert r1.len() == 0 && r2.len() == 0
+        assert srv.cancelled_ids.len() == 2
+        assert srv.cancelled_ids[0] == "42"
+        assert srv.cancelled_ids[1] == "req-abc"
+    }
+}
+
+test "LSP 3.17 JSON-RPC error codes: -32700 parse error, -32600 invalid request, -32601 unknown method, -32602 invalid params" {
+    let srv = new_server()
+    provide { BloodSnippetAnalyzerCap } {
+        let e1 = dispatch_lsp_message(mut srv, "{broken")
+        assert e1[0].contains("-32700")
+
+        let e2 = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"initialize\"}")
+        assert e2[0].contains("-32600")
+
+        let _ = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}")
+
+        let e3 = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":\"u1\",\"method\":\"workspace/nope\"}")
+        assert e3[0].contains("-32601") && e3[0].contains("\"id\":\"u1\"")
+
+        // Unknown notification without id emits no response
+        let n_unk = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"$/unknownNotif\"}")
+        assert n_unk.len() == 0
+
+        let e4 = dispatch_lsp_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{}}")
+        assert e4[0].contains("-32602")
+    }
+}
+
+// ============================================================================
+// 5. Algebraic Effects & Stdio Transport / WASM Bridge Tests
+// ============================================================================
+
+test "Algebraic effects: StdioLspTransport via Stdio.Capture, InMemoryLspTransport, BloodSnippetAnalyzerCap, and DeniedWorkspaceFsCap" {
+    // 1. InMemoryLspTransport + BloodSnippetAnalyzerCap
+    let srv_mem = new_server()
+    let sent = provide { InMemoryLspTransport, BloodSnippetAnalyzerCap } {
+        serve_one_transport_frame(mut srv_mem)?
+    }
+    assert sent == 1
+    assert srv_mem.initialized
+
+    // 2. StdioLspTransport via Stdio.Capture
+    let init_frame = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{}}")
+    provide { std.sys.Stdio.Capture, BloodSnippetAnalyzerCap } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(init_frame).view_of())
+        let srv_stdio = new_server()
+        let count = provide { StdioLspTransport } {
+            serve_one_transport_frame(mut srv_stdio)?
+        }
+        assert count == 1
+        let out_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert out_txt.starts_with("Content-Length: ")
+        assert out_txt.contains("\"id\":10")
+        assert out_txt.contains("\"textDocumentSync\":2")
+    }
+
+    // 3. DeniedWorkspaceFsCap fails closed
+    let fs_denied = provide { DeniedWorkspaceFsCap } {
+        try {
+            let _ = WorkspaceFsCap.read_workspace_file("file:///etc/passwd")?
+            false
+        } catch {
+            LspError.CapabilityDenied { capability, .. } => capability == "WorkspaceFsCap"
+            _ => false
+        }
+    }
+    assert fs_denied
+}
+
+test "StdioLspTransport preserves back-to-back pipelined frames from a single Stdio.Capture.feed" {
+    let p1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let p2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"
+    let coalesced = "${encode_lsp_frame(p1)}${encode_lsp_frame(p2)}"
+
+    provide { std.sys.Stdio.Capture, BloodSnippetAnalyzerCap } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(coalesced).view_of())
+        provide { StdioLspTransport } {
+            let f1 = LspTransport.read_frame()?
+            let f2 = LspTransport.read_frame()?
+            assert f1 == p1
+            assert f2 == p2
+        }
+    }
+}
+
+test "serve_stdio_lsp streams pipelined frames over Stdio.Capture until shutdown and exit" {
+    let f1 = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    let f2 = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"pub fn ok() { }  \"}}}")
+    let f3 = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+    let f4 = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    let wire = "${f1}${f2}${f3}${f4}"
+
+    provide { std.sys.Stdio.Capture, BloodSnippetAnalyzerCap, DeniedWorkspaceFsCap } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(wire).view_of())
+        let code = serve_stdio_lsp()?
+        assert code == 0u8
+        let out_txt = std.sys.Stdio.Capture.stdout_text()?
+        let stream = new_stream_buffer()
+        stream_push_chunk(mut stream, std.bytes.of_str(out_txt).view_of())
+        let replies = stream_drain_frames(mut stream)?
+        assert replies.len() == 3
+        assert replies[0].contains("\"id\":1")
+        assert replies[1].contains("trailing-whitespace")
+        assert replies[2].contains("\"id\":2")
+    }
+}
+
+test "WASM bridge lsp_dispatch and lsp_apply_edits including buffer-too-small negative return" {
+    let req = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+    let tiny = std.bytes.Bytes.zeroed(8)
+    let neg = blood_lsp_wasm.lsp_dispatch(std.bytes.of_str(req).view_of(), mut tiny.slice_mut(0, 8))
+    assert neg < 0
+
+    let big = std.bytes.Bytes.zeroed(2048)
+    let n = blood_lsp_wasm.lsp_dispatch(std.bytes.of_str(req).view_of(), mut big.slice_mut(0, 2048))
+    assert n > 0
+    let out_str = big.to_str_range(0, n.to_u64())?
+    assert out_str.starts_with("Content-Length: ")
+    assert out_str.contains("\"id\":7")
+
+    let edit_req = "{\"text\":\"a🔥b\",\"edits\":[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"text\":\"🚀\"}]}"
+    let e_out = std.bytes.Bytes.zeroed(2048)
+    let en = blood_lsp_wasm.lsp_apply_edits(std.bytes.of_str(edit_req).view_of(), mut e_out.slice_mut(0, 2048))
+    assert en > 0
+    let e_str = e_out.to_str_range(0, en.to_u64())?
+    assert e_str.contains("\"ok\":true")
+    assert e_str.contains("a🚀b")
+    assert e_str.contains("\"utf8Byte\":1")
+    assert e_str.contains("\"utf8Byte\":5")
+}
+
+// ============================================================================
+// 6. Formal `pkg/verify` Property Proofs
+// ============================================================================
+
+test "pkg/verify property: encode_lsp_frame -> LspStreamBuffer arbitrary randomized chunk splits recover exact payload byte-for-byte" {
+    let tokens: Vec<str> = []
+    tokens.push("hello")
+    tokens.push("café")
+    tokens.push("中文")
+    tokens.push("🔥")
+    tokens.push("🚀")
+    tokens.push("line1\\nline2")
+    tokens.push("service LspTransport")
+    tokens.push("12345")
+
+    verify.property(seed: 9171, trials: 250) { mut t =>
+        let frame_count = t.uint_span(1, 4)
+        let expected: Vec<str> = []
+        let wire = std.bytes.Bytes.new()
+        let f: u64 = 0
+        while f < frame_count {
+            let parts = t.uint_span(1, 5)
+            let body = "{\"id\":${f},\"msg\":\""
+            let p: u64 = 0
+            while p < parts {
+                let idx = t.pick(tokens.len())
+                body.push(tokens[idx])
+                p += 1
+            }
+            body.push("\"}")
+            expected.push(body.clone())
+            encode_lsp_frame_into(body, mut wire)
+            f += 1
+        }
+
+        let wire_bytes = wire.view_of()
+        let stream = new_stream_buffer()
+        let got: Vec<str> = []
+        let pos: u64 = 0
+        let ok = true
+        while pos < wire_bytes.len() {
+            let rem = wire_bytes.len() - pos
+            let max_step = if rem < 17 { rem } else { 17 }
+            let step = t.uint_span(1, max_step)
+            stream_push_chunk(mut stream, wire_bytes[pos..pos + step])
+            pos += step
+            let drained = try { stream_drain_frames(mut stream)? } catch {
+                _ => {
+                    ok = false
+                    []
+                }
+            }
+            let d: u64 = 0
+            while d < drained.len() {
+                got.push(drained[d].clone())
+                d += 1
+            }
+        }
+        if !ok || stream_pending_bytes(stream) != 0 || got.len() != expected.len() {
+            false
+        } else {
+            let eq_all = true
+            let k: u64 = 0
+            while k < expected.len() {
+                if got[k] != expected[k] {
+                    eq_all = false
+                }
+                k += 1
+            }
+            eq_all
+        }
+    }
+}
+
+test "pkg/verify property: UTF-16 <-> UTF-8 position mapping round-trips losslessly across ASCII, BMP, and astral surrogate pairs" {
+    let alphabet: Vec<str> = []
+    alphabet.push("a")
+    alphabet.push("Z")
+    alphabet.push(" ")
+    alphabet.push("é")
+    alphabet.push("中")
+    alphabet.push("€")
+    alphabet.push("🔥")
+    alphabet.push("🚀")
+    alphabet.push("𝄞")
+    alphabet.push("\n")
+
+    verify.property(seed: 9172, trials: 300) { mut t =>
+        let count = t.uint_span(1, 24)
+        let text = ""
+        let boundaries: Vec<u64> = []
+        boundaries.push(0)
+        let i: u64 = 0
+        while i < count {
+            let idx = t.pick(alphabet.len())
+            text.push(alphabet[idx])
+            boundaries.push(text.len())
+            i += 1
+        }
+        let all_ok = true
+        let b_idx: u64 = 0
+        while b_idx < boundaries.len() {
+            let off = boundaries[b_idx]
+            let pos = utf8_offset_to_utf16_pos(text, off)
+            let back = utf16_pos_to_utf8_offset(text, pos)
+            if back != off {
+                all_ok = false
+            }
+            b_idx += 1
+        }
+        all_ok
+    }
+}
+
+test "pkg/verify property: sequential incremental ranged edits match full-document replacement" {
+    let chunks: Vec<str> = []
+    chunks.push("fn ")
+    chunks.push("café")
+    chunks.push("中")
+    chunks.push("🔥")
+    chunks.push("🚀")
+    chunks.push("\n")
+    chunks.push("ok")
+    chunks.push("42")
+
+    verify.property(seed: 9173, trials: 250) { mut t =>
+        // Build initial random multilingual document
+        let init_n = t.uint_span(2, 12)
+        let init_text = ""
+        let i: u64 = 0
+        while i < init_n {
+            init_text.push(chunks[t.pick(chunks.len())])
+            i += 1
+        }
+
+        let inc_doc = TextDocument {
+            uri: "file:///prop.blood",
+            language_id: "blood",
+            version: 1,
+            text: init_text.clone(),
+        }
+        let oracle = init_text.clone()
+
+        let edit_count = t.uint_span(1, 5)
+        let e: u64 = 0
+        let ok = true
+        while e < edit_count {
+            // Collect all valid UTF-8 character boundaries in current oracle
+            let b: [u8] = oracle
+            let bounds: Vec<u64> = []
+            bounds.push(0)
+            let p: u64 = 0
+            while p < b.len() {
+                let w = utf8_char_width(b[p])
+                let step = if p + w <= b.len() { w } else { b.len() - p }
+                p += step
+                bounds.push(p)
+            }
+            let i1 = t.pick(bounds.len())
+            let i2 = t.pick(bounds.len())
+            let lo = if i1 <= i2 { bounds[i1] } else { bounds[i2] }
+            let hi = if i1 <= i2 { bounds[i2] } else { bounds[i1] }
+
+            let rep = chunks[t.pick(chunks.len())]
+            let start_pos = utf8_offset_to_utf16_pos(oracle, lo)
+            let end_pos = utf8_offset_to_utf16_pos(oracle, hi)
+
+            // Reference full-document splice using exact UTF-8 byte bounds
+            let next_oracle = std.bytes.Bytes.new()
+            if lo > 0 {
+                next_oracle.push_str_range(oracle, 0, lo)
+            }
+            next_oracle.push_str(rep)
+            if hi < oracle.len() {
+                next_oracle.push_str_range(oracle, hi, oracle.len() - hi)
+            }
+            oracle = next_oracle.into_str_lossy()
+
+            // Incremental UTF-16 ranged edit under test
+            let change = TextDocumentContentChangeEvent {
+                has_range: true,
+                range: Range { start: start_pos, end: end_pos },
+                text: rep.clone(),
+            }
+            let applied = try {
+                let _ = apply_single_change(mut inc_doc, change, e)?
+                true
+            } catch {
+                _ => false
+            }
+            if !applied || inc_doc.text != oracle {
+                ok = false
+            }
+            e += 1
+        }
+        ok
+    }
+}

@@ -1,0 +1,82 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img src="docs/assets/logo-dark.svg" alt="blood-lsp — Language Server Protocol 3.17 Kit in Pure Blood" width="420">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Pure-Blood (<code>v0.0.28</code>) Language Server Protocol 3.17 framing, UTF-16 incremental document sync, diagnostic &amp; symbol analyzer, and compile-time algebraic-effect server kit.</strong>
+</p>
+
+<p align="center">
+  <a href="https://mehdifanai.github.io/blood-lsp/">Live WASM Playground</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="bench/README.md">Benchmarks</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+---
+
+## What `blood-lsp` Provides
+
+- **Strict LSP 3.17 `Content-Length` Streaming Framer (`parse_lsp_frame`, `encode_lsp_frame`, `LspStreamBuffer`)**: Case-insensitive headers, optional `Content-Type`, arbitrary chunk assembly across reads (including 1-byte splits across `\r\n\r\n` and multi-byte UTF-8 payloads), back-to-back pipelined frames, 16 MiB frame cap, and fail-closed rejection of negative, missing, conflicting, or non-numeric `Content-Length` values without trapping.
+- **Exact UTF-16 ↔ UTF-8 Incremental Document Sync (`TextDocument`, `utf16_pos_to_utf8_offset`, `utf8_offset_to_utf16_pos`, `apply_content_changes`)**: Converts LSP 3.17 `(line, character)` UTF-16 code units—including 4-byte astral emoji/math surrogate pairs (`🔥`, `🚀`, `𝄞` = 2 UTF-16 units) and `\r\n` / `\n` / `\r` line endings—to exact UTF-8 byte offsets without ever splitting multi-byte characters. Supports both full-text and sequential incremental ranged edits (`textDocumentSync: 2`).
+- **Typed LSP 3.17 Server Engine & Built-In Analyzer**: Handles `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didClose`, `textDocument/publishDiagnostics`, `textDocument/hover`, `textDocument/completion`, `textDocument/documentSymbol`, `textDocument/definition`, `$/cancelRequest`, `shutdown`, and `exit`. Ships a zero-dependency analyzer that flags unbalanced brackets (`Error`), `TODO`/`FIXME` markers (`Warning`), trailing whitespace (`Hint`), and extracts `fn`, `struct`, `enum`, `service`, `layer`, and `const` declarations.
+- **Compile-Time Algebraic Effects**: Separates protocol logic from host I/O via `service LspTransport`, `service AnalyzerCap`, and `service WorkspaceFsCap`, with ready-to-use `StdioLspTransport`, `InMemoryLspTransport`, `BloodSnippetAnalyzerCap`, and fail-closed `DeniedWorkspaceFsCap` layers.
+- **Zero-Import WebAssembly Build (`docs/blood_lsp.wasm`)**: Compiles cleanly to `wasm32-unknown-unknown` with **0 host imports** (`122.9 KiB` raw / `52.9 KiB` gzip / `43.7 KiB` brotli), exporting `lsp_dispatch` and `lsp_apply_edits`.
+
+## Quickstart
+
+### Test & Property-Verify (`29` tests incl. `pkg/verify`)
+
+```bash
+blood check
+blood test
+```
+
+### Build & Run the Native Stdio LSP 3.17 Server
+
+```bash
+blood build --release --opt 3 --lto full -o lsp_server examples/lsp_server.blood
+./lsp_server
+```
+
+### Build & Verify the Zero-Import WASM Module
+
+```bash
+blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_lsp.wasm
+node bench/verify_wasm.mjs docs/blood_lsp.wasm
+```
+
+## Benchmarks (Windows x64, `blood 0.0.28`)
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="blood-lsp v0.9.0 peer benchmark chart" width="880">
+</p>
+
+| Workload | Blood Native (`-O3`) | Blood WASM (`-Oz`, 0 imports) | Node.js (V8) | Python 3 |
+|---|---:|---:|---:|---:|
+| `Content-Length` encode + parse | **44.6 ns** | — | 731.9 ns (`16.4×`) | 811.7 ns (`18.2×`) |
+| UTF-16 incremental edit (`🔥🚀`) | **161.6 ns** | 3.70 µs p50 (JSON + diags) | 136.9 ns (native UTF-16) | 2,780.1 ns (`17.2×`) |
+| Framed `didOpen` → `publishDiagnostics` | **1.16 µs** | 4.80 µs p50 (`194k ops/s`, init+open) | 2.48 µs (`2.1×`) | 7.03 µs (`6.1×`) |
+| Stdio cold start + 5-frame session | **4.93 ms** p50 | **0.23 ms** (in-process) | 29.90 ms (`6.1×`) | 33.62 ms (`6.8×`) |
+
+See [`bench/README.md`](bench/README.md) for full methodology, caveats, and reproduction commands.
+
+## Formal Property Proofs (`pkg/verify`)
+
+`tests.blood` includes 3 seeded `verify.property` proofs (800 randomized trials total):
+1. **Framing invariance**: `encode_lsp_frame` piped through `LspStreamBuffer` split at arbitrary randomized chunk boundaries (including multi-frame pipelined streams and UTF-8 emoji) always recovers exact payloads byte-for-byte.
+2. **UTF-16 ↔ UTF-8 bijection**: `utf8_offset_to_utf16_pos` and `utf16_pos_to_utf8_offset` round-trip losslessly at every character boundary across ASCII, BMP (`é`, `中`, `€`), and astral surrogate pairs (`🔥`, `🚀`, `𝄞`).
+3. **Incremental edit equivalence**: Sequential LSP ranged edits in UTF-16 coordinates match exact full-document byte-range splicing across randomized multilingual edit sequences.
+
+## Scope & Limitations
+
+- The built-in `BloodSnippetAnalyzerCap` is a lightweight lexical/structural analyzer (brackets, markers, whitespace, declaration outline, hover, prefix completion), not a full Blood typechecker. Replace `AnalyzerCap` with your own `layer` to plug in compiler diagnostics or cross-file indexes.
+- `WorkspaceFsCap` ships with `DeniedWorkspaceFsCap` by default so untrusted inputs and WASM embeds cannot touch the filesystem unless a host explicitly provides a filesystem layer.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

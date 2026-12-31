@@ -1,0 +1,8 @@
+target/
+.blood/
+*.exe
+*.obj
+*.pdb
+*.ilk
+/bench/lsp_server_*
+/bench/bench_native_*

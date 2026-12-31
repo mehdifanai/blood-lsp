@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-lsp v0.9.0 | Pure-Blood LSP 3.17 Kit &amp; Live WASM Inspector</title>
+  <meta name="description" content="Pure-Blood v0.0.28 Language Server Protocol 3.17 framing, UTF-16 incremental document sync, diagnostic analyzer, and algebraic-effect server kit compiled to zero-import WebAssembly.">
+  <meta property="og:title" content="blood-lsp v0.9.0 | Pure-Blood LSP 3.17 Server Kit">
+  <meta property="og:description" content="Strict Content-Length streaming framer, exact UTF-16 surrogate-pair document sync, and algebraic-effect LSP 3.17 engine in native Blood and 0-import WASM.">
+  <meta property="og:image" content="https://blood-lsp.pages.dev/og-card.png">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="assets/logo-mark.svg" alt="" width="24" height="24" class="brand-mark">
+        <span class="brand-name">blood-lsp</span>
+        <span class="badge">v0.9.0 · LSP 3.17</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#wire-inspector">Wire Inspector</a>
+        <a href="#utf16-debugger">UTF-16 Sync</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#embed">WASM Embed</a>
+        <a href="https://github.com/mehdifanai/blood-lsp" rel="noopener noreferrer">GitHub</a>
+        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Toggle light and dark theme">Light</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-label="Project overview">
+      <h1>LSP 3.17 framing &amp; UTF-16 sync in pure Blood.</h1>
+      <p class="lead">
+        Zero-dependency <span class="stamp">Content-Length</span> streaming framer, exact UTF-16 surrogate-pair incremental document sync, diagnostic &amp; symbol analyzer, and compile-time algebraic-effect server kit. Compiled to a <strong>0-import</strong> WebAssembly module running directly in this tab.
+      </p>
+      <div class="meta-row">
+        <span>Status: <strong id="wasm-status">Loading blood_lsp.wasm…</strong></span>
+        <span>WASM Size: <strong id="wasm-size-label">122.9 KiB raw · 43.7 KiB br</strong></span>
+        <span>Host Imports: <strong>0</strong></span>
+        <span>Toolchain: <strong>blood 0.0.28</strong></span>
+      </div>
+      <div class="quickstart-bar">
+        <code class="quickstart-code" id="quickstart-cmd">blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_lsp.wasm</code>
+        <div class="quickstart-actions">
+          <button type="button" class="btn btn-ghost" id="copy-quickstart">Copy build cmd</button>
+          <a href="#wire-inspector" class="btn btn-primary btn-anchor">Inspect Live WASM</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 1: Live LSP Content-Length Wire Inspector (lsp_dispatch) -->
+    <section id="wire-inspector" class="section" aria-labelledby="heading-wire">
+      <div class="section-head">
+        <h2 id="heading-wire">Live LSP Content-Length Wire Inspector</h2>
+        <span class="pill pill-mono">export: lsp_dispatch</span>
+      </div>
+      <p class="section-note">
+        Select an LSP 3.17 preset or edit the framed payload below. Single-frame requests and pipelined multi-frame sequences (such as <code>didOpen</code> + <code>hover</code>) are parsed byte-for-byte inside <code>blood_lsp.wasm</code> under <code>BloodSnippetAnalyzerCap</code> and <code>DeniedWorkspaceFsCap</code>.
+      </p>
+
+      <div class="preset-bar" role="group" aria-label="LSP wire presets">
+        <button type="button" class="preset-btn is-active" data-preset="initialize">initialize</button>
+        <button type="button" class="preset-btn" data-preset="didOpen">didOpen (diagnostics)</button>
+        <button type="button" class="preset-btn" data-preset="hover">hover</button>
+        <button type="button" class="preset-btn" data-preset="completion">completion</button>
+        <button type="button" class="preset-btn" data-preset="documentSymbol">documentSymbol</button>
+        <button type="button" class="preset-btn" data-preset="shutdown">shutdown</button>
+        <button type="button" class="preset-btn preset-warn" data-preset="malformed">malformed framing</button>
+      </div>
+
+      <div class="split-panel">
+        <div class="pane">
+          <div class="pane-bar">
+            <label for="wire-input" class="pane-title">Client Wire Stream (<code>Content-Length: N\r\n\r\n…</code>)</label>
+            <span class="mono muted tabular" id="wire-byte-count">0 bytes</span>
+          </div>
+          <textarea id="wire-input" class="code-input" rows="13" spellcheck="false" placeholder="Enter Content-Length framed LSP 3.17 JSON-RPC message(s)…"></textarea>
+          <div class="pane-actions">
+            <button type="button" id="btn-dispatch" class="btn btn-primary">Dispatch via WASM</button>
+            <button type="button" id="btn-reframe" class="btn btn-ghost">Sync Content-Length Headers</button>
+          </div>
+        </div>
+
+        <div class="pane">
+          <div class="pane-bar">
+            <span class="pane-title">Server Framed Output</span>
+            <div class="pane-metrics">
+              <span class="pill" id="wire-status-pill">Ready</span>
+              <span class="mono muted tabular" id="wire-latency">0.0 µs</span>
+            </div>
+          </div>
+          <pre id="wire-output" class="code-output" aria-live="polite"></pre>
+          <div class="pane-subhead">Decoded JSON Frames</div>
+          <pre id="wire-decoded" class="code-output code-output-decoded"></pre>
+        </div>
+      </div>
+
+      <div class="trace-block">
+        <div class="trace-head">
+          <span class="pane-title">Dispatch Session Trace</span>
+          <span class="mono muted tabular" id="trace-count">0 frames</span>
+        </div>
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">Preset / Input</th>
+                <th scope="col">In Bytes</th>
+                <th scope="col">Out Frames</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">WASM Time</th>
+              </tr>
+            </thead>
+            <tbody id="trace-body">
+              <tr>
+                <td colspan="6" class="muted">Dispatch a preset to inspect live WASM execution telemetry.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 2: Live UTF-16 Incremental Edit Debugger (lsp_apply_edits) -->
+    <section id="utf16-debugger" class="section" aria-labelledby="heading-utf16">
+      <div class="section-head">
+        <h2 id="heading-utf16">Live UTF-16 Incremental Edit Debugger</h2>
+        <span class="pill pill-mono">export: lsp_apply_edits</span>
+      </div>
+      <p class="section-note">
+        LSP 3.17 positions count <strong>UTF-16 code units</strong>: ASCII (<code>1 B</code>), BMP characters like <code>é</code> (<code>2 B</code>) and <code>中</code> (<code>3 B</code>) each count as <strong>1</strong> UTF-16 unit, while astral emoji like <code>🔥</code> and <code>🚀</code> (<code>4 B</code> UTF-8) count as <strong>2</strong> UTF-16 surrogate units. Edit the source buffer and ranged JSON edits to inspect exact UTF-16 → UTF-8 byte splicing and live diagnostics.
+      </p>
+
+      <div class="preset-bar" role="group" aria-label="UTF-16 edit presets">
+        <button type="button" class="edit-preset-btn is-active" data-edit-preset="surrogate">Emoji Surrogate Swap (🔥🚀)</button>
+        <button type="button" class="edit-preset-btn" data-edit-preset="sequential">Sequential Multi-Edit</button>
+        <button type="button" class="edit-preset-btn" data-edit-preset="fix_diags">Fix Diagnostics In-Place</button>
+        <button type="button" class="edit-preset-btn preset-warn" data-edit-preset="inverted">Inverted Range Error</button>
+      </div>
+
+      <div class="split-panel">
+        <div class="pane">
+          <div class="pane-bar">
+            <label for="edit-source" class="pane-title">Initial Document Text (UTF-8 / Astral Emoji)</label>
+            <span class="mono muted tabular" id="edit-src-stats">0 B · 0 UTF-16</span>
+          </div>
+          <textarea id="edit-source" class="code-input code-input-short" rows="6" spellcheck="false" placeholder="Source text buffer…"></textarea>
+          <div class="pane-bar pane-bar-mid">
+            <label for="edit-json" class="pane-title">Sequential LSP <code>contentChanges</code> JSON Array</label>
+          </div>
+          <textarea id="edit-json" class="code-input code-input-short" rows="8" spellcheck="false" placeholder='[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"text":"🚀"}]'></textarea>
+          <div class="pane-actions">
+            <button type="button" id="btn-apply-edits" class="btn btn-primary">Apply Edits via WASM</button>
+          </div>
+        </div>
+
+        <div class="pane">
+          <div class="pane-bar">
+            <span class="pane-title">Updated Buffer &amp; UTF-16 → UTF-8 Offset Math</span>
+            <div class="pane-metrics">
+              <span class="pill" id="edit-status-pill">Ready</span>
+              <span class="mono muted tabular" id="edit-latency">0.0 µs</span>
+            </div>
+          </div>
+          <pre id="edit-result-text" class="code-output code-output-short" aria-live="polite"></pre>
+          <div class="pane-subhead">Per-Edit Offset Resolution Table</div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th scope="col">Step</th>
+                  <th scope="col">Start (UTF-16 → B)</th>
+                  <th scope="col">End (UTF-16 → B)</th>
+                  <th scope="col">Δ Bytes</th>
+                  <th scope="col">Rep UTF-16</th>
+                </tr>
+              </thead>
+              <tbody id="edit-steps-body">
+                <tr>
+                  <td colspan="5" class="muted">Run an edit to inspect exact UTF-16 to UTF-8 offset conversion.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pane-subhead">Re-Analyzed Diagnostics (<span id="edit-diag-count" class="tabular">0</span>)</div>
+          <pre id="edit-diags-out" class="code-output code-output-compact"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel 3: Live Browser Benchmark & Peer Comparison -->
+    <section id="benchmarks" class="section" aria-labelledby="heading-bench">
+      <div class="section-head">
+        <h2 id="heading-bench">Live Browser WASM &amp; Peer Benchmarks</h2>
+        <button type="button" id="btn-run-bench" class="btn btn-primary">Run 1,000-Op Browser Benchmark</button>
+      </div>
+      <p class="section-note">
+        Measure live WebAssembly throughput in your own browser or inspect the reproducible Windows x64 peer benchmarks comparing native Blood (<code>-O3</code>), zero-import Blood WASM (<code>-Oz</code> LTO), Node.js V8, and Python 3. Full methodology in <a href="https://github.com/mehdifanai/blood-lsp/blob/main/bench/README.md" rel="noopener noreferrer">bench/README.md</a>.
+      </p>
+
+      <div class="bench-live-strip" id="live-bench-results" aria-live="polite">
+        <div class="metric-cell">
+          <span class="metric-label">lsp_dispatch (initialize)</span>
+          <strong class="metric-value tabular" id="bench-init-val">Click Run Benchmark</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">lsp_dispatch (didOpen + diags)</span>
+          <strong class="metric-value tabular" id="bench-open-val">Not run</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">lsp_apply_edits (UTF-16 emoji)</span>
+          <strong class="metric-value tabular" id="bench-edit-val">Not run</strong>
+        </div>
+      </div>
+
+      <figure class="chart-figure">
+        <img src="assets/benchmarks.svg" alt="Peer benchmark comparison chart: blood-lsp native and WASM versus Node.js and Python" width="880" height="430" class="bench-chart">
+        <figcaption class="chart-caption">
+          Measured on Windows x64 with <code>blood 0.0.28</code>. Native <code>Content-Length</code> framing runs at <code>44.6 ns</code> (16.4× faster than Node.js, 18.2× faster than Python); stdio 5-frame cold-start sessions complete in <code>4.93 ms</code> p50.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- Panel 4: Copyable JS Embed -->
+    <section id="embed" class="section" aria-labelledby="heading-embed">
+      <div class="section-head">
+        <h2 id="heading-embed">Zero-Import WebAssembly Embed</h2>
+        <button type="button" id="copy-embed" class="btn btn-ghost">Copy JS Snippet</button>
+      </div>
+      <p class="section-note">
+        Instantiate <code>blood_lsp.wasm</code> in any browser, Cloudflare Worker, or Node.js runtime with an empty import object (<code>{}</code>) and call <code>lsp_dispatch</code> or <code>lsp_apply_edits</code> directly.
+      </p>
+      <pre class="code-output code-output-embed" id="embed-snippet"><code>const { instance } = await WebAssembly.instantiateStreaming(fetch("blood_lsp.wasm"), {});
+instance.exports.__wasm_call_ctors?.();
+const { memory, blood_alloc, blood_free, lsp_dispatch } = instance.exports;
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+const wire = enc.encode(`Content-Length: ${enc.encode(body).length}\r\n\r\n${body}`);
+
+const inPtr = blood_alloc(wire.length, 16) &gt;&gt;&gt; 0;
+const outCap = 8192;
+const outPtr = blood_alloc(outCap, 16) &gt;&gt;&gt; 0;
+new Uint8Array(memory.buffer).set(wire, inPtr);
+
+const n = lsp_dispatch(inPtr, wire.length, outPtr, outCap);
+const reply = dec.decode(new Uint8Array(memory.buffer, outPtr, n));
+blood_free(inPtr, wire.length);
+blood_free(outPtr, outCap);
+console.log(reply);</code></pre>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span><strong>blood-lsp v0.9.0</strong> · MIT License · Pure Blood <code>0.0.28</code></span>
+      <span>Built with 0 external runtime dependencies &amp; 0 WASM host imports</span>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

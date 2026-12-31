@@ -1,0 +1,2195 @@
+namespace blood_lsp
+
+pub const LSP_VERSION: str = "3.17"
+pub const SERVER_NAME: str = "blood-lsp"
+pub const SERVER_VERSION: str = "0.9.0"
+pub const MAX_FRAME_BYTES: u64 = 16777216
+pub const MAX_HEADER_BYTES: u64 = 16384
+
+// ============================================================================
+// Core Typed LSP 3.17 Protocol & Error Types
+// ============================================================================
+
+@derive(Show)
+pub enum LspError {
+    InvalidHeader { detail: str },
+    FrameTooLarge { declared: u64, max: u64 },
+    InvalidUtf8 { detail: str },
+    BadJson { detail: str },
+    InvalidParams { detail: str },
+    TransportClosed,
+    IoError { detail: str },
+    CapabilityDenied { capability: str, detail: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64,
+    pub character: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Information,
+    Hint,
+}
+
+pub fn severity_code(sev: DiagnosticSeverity) -> u64 {
+    match sev {
+        .Error => 1
+        .Warning => 2
+        .Information => 3
+        .Hint => 4
+    }
+}
+
+@derive(Show)
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: DiagnosticSeverity,
+    pub code: str,
+    pub source: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Class,
+    Enum,
+    Interface,
+    Function,
+    Constant,
+    Struct,
+}
+
+pub fn symbol_kind_code(kind: SymbolKind) -> u64 {
+    match kind {
+        .Class => 5
+        .Enum => 10
+        .Interface => 11
+        .Function => 12
+        .Constant => 14
+        .Struct => 23
+    }
+}
+
+pub fn symbol_kind_label(kind: SymbolKind) -> str {
+    match kind {
+        .Class => "layer"
+        .Enum => "enum"
+        .Interface => "service"
+        .Function => "fn"
+        .Constant => "const"
+        .Struct => "struct"
+    }
+}
+
+@derive(Show)
+pub struct DocumentSymbol {
+    pub name: str,
+    pub detail: str,
+    pub kind: SymbolKind,
+    pub range: Range,
+    pub selection_range: Range,
+}
+
+@derive(Show)
+pub struct CompletionItem {
+    pub label: str,
+    pub kind: u64,
+    pub detail: str,
+}
+
+@derive(Show)
+pub struct HoverResult {
+    pub markdown: str,
+    pub range: Range,
+}
+
+@derive(Show)
+pub struct TextDocument {
+    pub uri: str,
+    pub language_id: str,
+    pub version: i64,
+    pub text: str,
+}
+
+@derive(Show)
+pub struct TextDocumentContentChangeEvent {
+    pub has_range: bool,
+    pub range: Range,
+    pub text: str,
+}
+
+@derive(Show)
+pub enum RequestId {
+    None,
+    Int(i64),
+    Str(str),
+}
+
+// ============================================================================
+// Compile-Time Algebraic Effect Capabilities
+// ============================================================================
+
+/// Transport capability for framed LSP 3.17 JSON-RPC streams.
+pub service LspTransport {
+    fn read_frame() -> str fails { LspError }
+    fn write_frame(payload: str) -> () fails { LspError }
+}
+
+/// Pure code-intelligence analyzer capability (diagnostics, symbols, hover, completion).
+pub service AnalyzerCap {
+    fn analyze_diagnostics(text: str) -> Vec<Diagnostic>
+    fn extract_symbols(text: str) -> Vec<DocumentSymbol>
+    fn hover_symbol(text: str, pos: Position) -> Option<HoverResult>
+    fn complete_symbols(text: str, pos: Position) -> Vec<CompletionItem>
+}
+
+/// Workspace filesystem capability, denied by default under least-privilege sandboxes.
+pub service WorkspaceFsCap {
+    fn read_workspace_file(uri: str) -> str fails { LspError }
+}
+
+/// Default pure-Blood snippet analyzer layer (zero I/O, zero external dependencies).
+pub layer BloodSnippetAnalyzerCap: AnalyzerCap {
+    fn analyze_diagnostics(text: str) -> Vec<Diagnostic> {
+        analyze_diagnostics(text)
+    }
+    fn extract_symbols(text: str) -> Vec<DocumentSymbol> {
+        extract_document_symbols(text)
+    }
+    fn hover_symbol(text: str, pos: Position) -> Option<HoverResult> {
+        hover_at_position(text, pos)
+    }
+    fn complete_symbols(text: str, pos: Position) -> Vec<CompletionItem> {
+        completions_at_position(text, pos)
+    }
+}
+
+/// Fail-closed workspace filesystem layer for sandboxed/WASM/untrusted LSP sessions.
+pub layer DeniedWorkspaceFsCap: WorkspaceFsCap {
+    fn read_workspace_file(uri: str) -> str fails { LspError } {
+        fail .CapabilityDenied {
+            capability: "WorkspaceFsCap",
+            detail: "workspace file read denied for ${uri}",
+        }
+    }
+}
+
+// ============================================================================
+// Strict LSP 3.17 Content-Length Streaming Framer
+// ============================================================================
+
+/// Encode a JSON-RPC payload into an LSP 3.17 `Content-Length` frame.
+pub fn encode_lsp_frame(payload: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 32)
+    encode_lsp_frame_into(payload, mut out)
+    out.into_str_lossy()
+}
+
+/// Append a `Content-Length: N\r\n\r\n<payload>` frame directly into `out`.
+pub fn encode_lsp_frame_into(payload: str, mut out: std.bytes.Bytes) {
+    out.push_str("Content-Length: ")
+    out.push_u64(payload.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(payload)
+}
+
+/// Append a `Content-Length` frame from raw bytes directly into `out`.
+pub fn encode_lsp_frame_bytes_into(payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("Content-Length: ")
+    out.push_u64(payload.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(payload)
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    let limit = if n > MAX_HEADER_BYTES + 4 { MAX_HEADER_BYTES + 4 } else { n }
+    let i: u64 = 0
+    while i + 3 < limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn slice_eq_ignore_ascii_case(a: [u8], want_lower: str) -> bool {
+    let wb: [u8] = want_lower
+    if a.len() != wb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower_byte(a[i]) != wb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_ows_range(buf: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (buf[s] == 32 || buf[s] == 9) {
+        s += 1
+    }
+    while e > s && (buf[e - 1] == 32 || buf[e - 1] == 9) {
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn parse_strict_u64_slice(buf: [u8], start: u64, end: u64) -> u64 fails { LspError } {
+    if start >= end {
+        fail .InvalidHeader { detail: "empty Content-Length value" }
+    }
+    let acc: u64 = 0
+    let i = start
+    while i < end {
+        let c = buf[i]
+        if c < 48 || c > 57 {
+            fail .InvalidHeader { detail: "invalid non-digit character in Content-Length" }
+        }
+        let digit = (c - 48).to_u64()
+        if acc > (MAX_FRAME_BYTES / 10) + 1 {
+            fail .FrameTooLarge { declared: MAX_FRAME_BYTES + 1, max: MAX_FRAME_BYTES }
+        }
+        acc = acc * 10 + digit
+        if acc > MAX_FRAME_BYTES {
+            fail .FrameTooLarge { declared: acc, max: MAX_FRAME_BYTES }
+        }
+        i += 1
+    }
+    acc
+}
+
+/// Parse one LSP 3.17 `Content-Length` frame from the start of `buf`.
+/// Returns `.None` when more bytes are required; `.Some((payload, bytes_consumed))` on complete frame.
+/// Rejects missing, negative, non-numeric, conflicting duplicate, or >16 MiB `Content-Length` headers without trapping.
+pub fn parse_lsp_frame(buf: [u8]) -> Option<(str, u64)> fails { LspError } {
+    if buf.len() == 0 {
+        return .None
+    }
+    let header_end_opt = find_header_end(buf)
+    let header_end = match header_end_opt {
+        .Some(pos) => pos
+        .None => {
+            if buf.len() > MAX_HEADER_BYTES {
+                fail .InvalidHeader { detail: "LSP header section exceeds 16 KiB limit" }
+            }
+            return .None
+        }
+    }
+    if header_end > MAX_HEADER_BYTES {
+        fail .InvalidHeader { detail: "LSP header section exceeds 16 KiB limit" }
+    }
+
+    let has_content_length = false
+    let content_length: u64 = 0
+    let line_start: u64 = 0
+    while line_start <= header_end {
+        // Find end of this header line (\r\n) or header_end
+        let line_end = line_start
+        while line_end < header_end {
+            if buf[line_end] == 13 && line_end + 1 < header_end && buf[line_end + 1] == 10 {
+                break
+            }
+            if buf[line_end] == 13 || buf[line_end] == 10 {
+                fail .InvalidHeader { detail: "bare CR or LF in LSP header line" }
+            }
+            line_end += 1
+        }
+        if line_end == line_start {
+            fail .InvalidHeader { detail: "empty header line before CRLFCRLF" }
+        }
+        // Locate colon separator
+        let colon: u64 = line_start
+        let found_colon = false
+        while colon < line_end {
+            if buf[colon] == 58 {
+                found_colon = true
+                break
+            }
+            colon += 1
+        }
+        if !found_colon || colon == line_start {
+            fail .InvalidHeader { detail: "malformed LSP header missing colon separator" }
+        }
+        let (k_start, k_end) = trim_ows_range(buf, line_start, colon)
+        let (v_start, v_end) = trim_ows_range(buf, colon + 1, line_end)
+        if k_start >= k_end {
+            fail .InvalidHeader { detail: "empty LSP header name" }
+        }
+        if slice_eq_ignore_ascii_case(buf[k_start..k_end], "content-length") {
+            let parsed_len = parse_strict_u64_slice(buf, v_start, v_end)?
+            if has_content_length && parsed_len != content_length {
+                fail .InvalidHeader { detail: "conflicting duplicate Content-Length headers" }
+            }
+            has_content_length = true
+            content_length = parsed_len
+        } else if slice_eq_ignore_ascii_case(buf[k_start..k_end], "content-type") {
+            if v_start >= v_end {
+                fail .InvalidHeader { detail: "empty Content-Type header value" }
+            }
+        }
+        if line_end == header_end {
+            break
+        }
+        line_start = line_end + 2
+    }
+
+    if !has_content_length {
+        fail .InvalidHeader { detail: "missing required Content-Length header" }
+    }
+    let body_start = header_end + 4
+    if buf.len() - body_start < content_length {
+        return .None
+    }
+    let body_end = body_start + content_length
+    let payload = try {
+        std.text.from_utf8_slice(buf[body_start..body_end])?
+    } catch {
+        _ => fail .InvalidUtf8 { detail: "LSP frame body is not valid UTF-8" }
+    }
+    .Some((payload, body_end))
+}
+
+/// Incremental streaming buffer for LSP 3.17 `Content-Length` byte streams.
+/// Handles arbitrary chunk splitting across headers/bodies and back-to-back pipelined frames.
+pub struct LspStreamBuffer {
+    pub bytes: std.bytes.Bytes,
+}
+
+pub fn new_stream_buffer() -> LspStreamBuffer {
+    LspStreamBuffer { bytes: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub fn stream_push_chunk(mut stream: LspStreamBuffer, chunk: [u8]) {
+    if chunk.len() > 0 {
+        stream.bytes.push_bytes(chunk)
+    }
+}
+
+pub fn stream_pending_bytes(stream: LspStreamBuffer) -> u64 {
+    stream.bytes.len()
+}
+
+pub fn stream_try_next_frame(mut stream: LspStreamBuffer) -> Option<str> fails { LspError } {
+    let parsed = parse_lsp_frame(stream.bytes.view_of())?
+    match parsed {
+        .None => .None
+        .Some((payload, consumed)) => {
+            stream.bytes.consume(consumed)
+            .Some(payload)
+        }
+    }
+}
+
+pub fn stream_drain_frames(mut stream: LspStreamBuffer) -> Vec<str> fails { LspError } {
+    let frames: Vec<str> = []
+    loop {
+        let next = stream_try_next_frame(mut stream)?
+        match next {
+            .None => break
+            .Some(f) => frames.push(f)
+        }
+    }
+    frames
+}
+
+// ============================================================================
+// Exact UTF-16 <-> UTF-8 Position & Incremental Document Sync Engine
+// ============================================================================
+
+priv fn utf8_char_width(lead: u8) -> u64 {
+    if lead < 128 { 1 }
+    else if lead < 224 { 2 }
+    else if lead < 240 { 3 }
+    else { 4 }
+}
+
+/// Count total UTF-16 code units in a UTF-8 string (BMP = 1 unit, astral >= U+10000 = 2 units).
+pub fn count_utf16_units(text: str) -> u64 {
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let w = utf8_char_width(b[i])
+        units += if w == 4 { 2 } else { 1 }
+        let step = if i + w <= n { w } else { n - i }
+        i += step
+    }
+    units
+}
+
+/// Convert an LSP 3.17 `(line, character)` UTF-16 position to an exact UTF-8 byte offset.
+/// Handles `\r\n`, `\n`, and `\r` line endings, BMP multibyte UTF-8 (`é`, `中`),
+/// and astral surrogate pairs (`🔥`, `🚀` = 4 UTF-8 bytes = 2 UTF-16 code units).
+/// Never returns an offset inside a multi-byte UTF-8 sequence.
+pub fn utf16_pos_to_utf8_offset(text: str, pos: Position) -> u64 {
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    let cur_line: u64 = 0
+
+    // Advance to the beginning of `pos.line`
+    while cur_line < pos.line && i < n {
+        if b[i] == 13 {
+            if i + 1 < n && b[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            cur_line += 1
+        } else if b[i] == 10 {
+            i += 1
+            cur_line += 1
+        } else {
+            let w = utf8_char_width(b[i])
+            let step = if i + w <= n { w } else { n - i }
+            i += step
+        }
+    }
+
+    if cur_line < pos.line {
+        return n
+    }
+
+    // Advance `pos.character` UTF-16 code units within the line (stopping before line terminator)
+    let cur_u16: u64 = 0
+    while i < n && cur_u16 < pos.character {
+        let c = b[i]
+        if c == 10 || c == 13 {
+            break
+        }
+        let w = utf8_char_width(c)
+        let u16_w: u64 = if w == 4 { 2 } else { 1 }
+        // If target lands strictly inside a surrogate pair, stay on the safe UTF-8 char boundary
+        if cur_u16 + u16_w > pos.character {
+            break
+        }
+        let step = if i + w <= n { w } else { n - i }
+        i += step
+        cur_u16 += u16_w
+    }
+    i
+}
+
+/// Convert a UTF-8 byte offset to an exact LSP 3.17 `(line, character)` UTF-16 position.
+/// Offsets beyond `text.len()` clamp to EOF; mid-character offsets snap to the containing char boundary.
+pub fn utf8_offset_to_utf16_pos(text: str, byte_offset: u64) -> Position {
+    let b: [u8] = text
+    let n = b.len()
+    let target = if byte_offset > n { n } else { byte_offset }
+    let i: u64 = 0
+    let line: u64 = 0
+    let col_u16: u64 = 0
+
+    while i < target {
+        let c = b[i]
+        if c == 13 {
+            if i + 1 < n && b[i + 1] == 10 {
+                if i + 2 <= target {
+                    i += 2
+                    line += 1
+                    col_u16 = 0
+                } else {
+                    break
+                }
+            } else {
+                i += 1
+                line += 1
+                col_u16 = 0
+            }
+        } else if c == 10 {
+            i += 1
+            line += 1
+            col_u16 = 0
+        } else {
+            let w = utf8_char_width(c)
+            if i + w > target {
+                break
+            }
+            col_u16 += if w == 4 { 2 } else { 1 }
+            i += w
+        }
+    }
+    Position { line: line, character: col_u16 }
+}
+
+/// Detailed offset record for a single applied incremental/full edit step.
+@derive(Show)
+pub struct AppliedEditStep {
+    pub index: u64,
+    pub full_document: bool,
+    pub start_line: u64,
+    pub start_character: u64,
+    pub start_byte: u64,
+    pub end_line: u64,
+    pub end_character: u64,
+    pub end_byte: u64,
+    pub removed_bytes: u64,
+    pub inserted_bytes: u64,
+    pub replacement_utf16_units: u64,
+}
+
+/// Apply one LSP `TextDocumentContentChangeEvent` in place and return its offset telemetry.
+pub fn apply_single_change(
+    mut doc: TextDocument,
+    change: TextDocumentContentChangeEvent,
+    step_index: u64,
+) -> AppliedEditStep fails { LspError } {
+    if !change.has_range {
+        let old_len = doc.text.len()
+        let new_len = change.text.len()
+        let end_pos = utf8_offset_to_utf16_pos(doc.text, old_len)
+        doc.text = change.text.clone()
+        return AppliedEditStep {
+            index: step_index,
+            full_document: true,
+            start_line: 0,
+            start_character: 0,
+            start_byte: 0,
+            end_line: end_pos.line,
+            end_character: end_pos.character,
+            end_byte: old_len,
+            removed_bytes: old_len,
+            inserted_bytes: new_len,
+            replacement_utf16_units: count_utf16_units(change.text),
+        }
+    }
+
+    let r = change.range
+    if r.start.line > r.end.line || (r.start.line == r.end.line && r.start.character > r.end.character) {
+        fail .InvalidParams { detail: "inverted edit range: start position is after end position" }
+    }
+    let start_off = utf16_pos_to_utf8_offset(doc.text, r.start)
+    let end_off = utf16_pos_to_utf8_offset(doc.text, r.end)
+    if start_off > end_off {
+        fail .InvalidParams { detail: "edit start byte offset exceeds end byte offset" }
+    }
+
+    let old_len = doc.text.len()
+    let removed = end_off - start_off
+    let inserted = change.text.len()
+    let rebuilt = std.bytes.Bytes.with_capacity(old_len - removed + inserted)
+    if start_off > 0 {
+        rebuilt.push_str_range(doc.text, 0, start_off)
+    }
+    if inserted > 0 {
+        rebuilt.push_str(change.text)
+    }
+    if end_off < old_len {
+        rebuilt.push_str_range(doc.text, end_off, old_len - end_off)
+    }
+    doc.text = rebuilt.into_str_lossy()
+
+    AppliedEditStep {
+        index: step_index,
+        full_document: false,
+        start_line: r.start.line,
+        start_character: r.start.character,
+        start_byte: start_off,
+        end_line: r.end.line,
+        end_character: r.end.character,
+        end_byte: end_off,
+        removed_bytes: removed,
+        inserted_bytes: inserted,
+        replacement_utf16_units: count_utf16_units(change.text),
+    }
+}
+
+/// Apply a sequence of LSP `contentChanges` in order to `doc` (supporting both full-text and incremental UTF-16 ranges).
+pub fn apply_content_changes(
+    mut doc: TextDocument,
+    changes: Vec<TextDocumentContentChangeEvent>,
+) -> Vec<AppliedEditStep> fails { LspError } {
+    let steps: Vec<AppliedEditStep> = []
+    let i: u64 = 0
+    while i < changes.len() {
+        let step = apply_single_change(mut doc, changes[i], i)?
+        steps.push(step)
+        i += 1
+    }
+    steps
+}
+
+// ============================================================================
+// Pure-Blood Diagnostic, Symbol, Hover & Completion Analyzer
+// ============================================================================
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+priv fn count_lines(text: str) -> u64 {
+    let b: [u8] = text
+    let n = b.len()
+    let lines: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        if b[i] == 13 {
+            if i + 1 < n && b[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            lines += 1
+        } else if b[i] == 10 {
+            i += 1
+            lines += 1
+        } else {
+            i += 1
+        }
+    }
+    lines
+}
+
+priv fn line_utf16_col_at_byte(b: [u8], line_start: u64, target_byte: u64) -> u64 {
+    let i = line_start
+    let col: u64 = 0
+    while i < target_byte && i < b.len() {
+        let w = utf8_char_width(b[i])
+        col += if w == 4 { 2 } else { 1 }
+        let step = if i + w <= b.len() { w } else { b.len() - i }
+        i += step
+    }
+    col
+}
+
+priv fn slice_matches_str_at(b: [u8], at: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len() > end {
+        return false
+    }
+    let k: u64 = 0
+    while k < nb.len() {
+        if b[at + k] != nb[k] {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+@derive(Copy, Show)
+priv struct BracketEntry {
+    pub ch: u8,
+    pub line: u64,
+    pub col_u16: u64,
+}
+
+priv fn matching_close(open_ch: u8) -> u8 {
+    if open_ch == 40 { 41 }
+    else if open_ch == 91 { 93 }
+    else { 125 }
+}
+
+priv fn bracket_name(ch: u8) -> str {
+    if ch == 40 { "(" }
+    else if ch == 41 { ")" }
+    else if ch == 91 { "[" }
+    else if ch == 93 { "]" }
+    else if ch == 123 { "{" }
+    else { "}" }
+}
+
+/// Analyze source text for LSP diagnostics:
+/// - Unbalanced / unclosed brackets (`Error`, severity 1), ignoring strings and `//` comments
+/// - `TODO` and `FIXME` markers (`Warning`, severity 2)
+/// - Trailing horizontal whitespace (`Hint`, severity 4)
+pub fn analyze_diagnostics(text: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    let b: [u8] = text
+    let n = b.len()
+
+    let stack: Vec<BracketEntry> = []
+    let line: u64 = 0
+    let pos: u64 = 0
+
+    while pos <= n {
+        // Determine current line span [line_start, line_end) excluding \r/\n
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && b[line_end] != 10 && b[line_end] != 13 {
+            line_end += 1
+        }
+
+        // 1. Trailing whitespace check
+        let trim_end = line_end
+        while trim_end > line_start && (b[trim_end - 1] == 32 || b[trim_end - 1] == 9) {
+            trim_end -= 1
+        }
+        if trim_end < line_end {
+            let ws_start_u16 = line_utf16_col_at_byte(b, line_start, trim_end)
+            let ws_end_u16 = line_utf16_col_at_byte(b, line_start, line_end)
+            diags.push(Diagnostic {
+                range: Range {
+                    start: Position { line: line, character: ws_start_u16 },
+                    end: Position { line: line, character: ws_end_u16 },
+                },
+                severity: .Hint,
+                code: "trailing-whitespace",
+                source: SERVER_NAME,
+                message: "Trailing whitespace on line ${line + 1}",
+            })
+        }
+
+        // 2. Scan line for TODO / FIXME warnings and brackets (respecting strings & // comments)
+        let i = line_start
+        let col_u16: u64 = 0
+        let in_str = false
+        let escaped = false
+        let in_comment = false
+
+        while i < line_end {
+            let c = b[i]
+            // Check TODO / FIXME markers (word-bounded) anywhere on the line
+            if !in_str {
+                let prev_ok = i == line_start || !is_ident_cont(b[i - 1])
+                if prev_ok && slice_matches_str_at(b, i, line_end, "FIXME") {
+                    let next_ok = i + 5 >= line_end || !is_ident_cont(b[i + 5])
+                    if next_ok {
+                        diags.push(Diagnostic {
+                            range: Range {
+                                start: Position { line: line, character: col_u16 },
+                                end: Position { line: line, character: col_u16 + 5 },
+                            },
+                            severity: .Warning,
+                            code: "fixme-marker",
+                            source: SERVER_NAME,
+                            message: "Unresolved FIXME marker",
+                        })
+                    }
+                } else if prev_ok && slice_matches_str_at(b, i, line_end, "TODO") {
+                    let next_ok = i + 4 >= line_end || !is_ident_cont(b[i + 4])
+                    if next_ok {
+                        diags.push(Diagnostic {
+                            range: Range {
+                                start: Position { line: line, character: col_u16 },
+                                end: Position { line: line, character: col_u16 + 4 },
+                            },
+                            severity: .Warning,
+                            code: "todo-marker",
+                            source: SERVER_NAME,
+                            message: "Unresolved TODO marker",
+                        })
+                    }
+                }
+            }
+
+            if !in_comment {
+                if in_str {
+                    if escaped {
+                        escaped = false
+                    } else if c == 92 {
+                        escaped = true
+                    } else if c == 34 {
+                        in_str = false
+                    }
+                } else {
+                    if c == 47 && i + 1 < line_end && b[i + 1] == 47 {
+                        in_comment = true
+                    } else if c == 34 {
+                        in_str = true
+                    } else if c == 40 || c == 91 || c == 123 {
+                        stack.push(BracketEntry { ch: c, line: line, col_u16: col_u16 })
+                    } else if c == 41 || c == 93 || c == 125 {
+                        if stack.is_empty() {
+                            diags.push(Diagnostic {
+                                range: Range {
+                                    start: Position { line: line, character: col_u16 },
+                                    end: Position { line: line, character: col_u16 + 1 },
+                                },
+                                severity: .Error,
+                                code: "unbalanced-bracket",
+                                source: SERVER_NAME,
+                                message: "Unexpected closing '${bracket_name(c)}' with no matching opener",
+                            })
+                        } else {
+                            let top = stack[stack.len() - 1]
+                            if matching_close(top.ch) == c {
+                                let _ = try { stack.pop()? } catch { _ => top }
+                            } else {
+                                diags.push(Diagnostic {
+                                    range: Range {
+                                        start: Position { line: line, character: col_u16 },
+                                        end: Position { line: line, character: col_u16 + 1 },
+                                    },
+                                    severity: .Error,
+                                    code: "unbalanced-bracket",
+                                    source: SERVER_NAME,
+                                    message: "Mismatched bracket: expected '${bracket_name(matching_close(top.ch))}', found '${bracket_name(c)}'",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            let w = utf8_char_width(c)
+            col_u16 += if w == 4 { 2 } else { 1 }
+            let step = if i + w <= line_end { w } else { line_end - i }
+            i += step
+        }
+
+        // Advance past line ending
+        if line_end >= n {
+            break
+        }
+        if b[line_end] == 13 && line_end + 1 < n && b[line_end + 1] == 10 {
+            pos = line_end + 2
+        } else {
+            pos = line_end + 1
+        }
+        line += 1
+    }
+
+    // 3. Report any unclosed opening brackets remaining on the stack
+    let s_idx: u64 = 0
+    while s_idx < stack.len() {
+        let unclosed = stack[s_idx]
+        diags.push(Diagnostic {
+            range: Range {
+                start: Position { line: unclosed.line, character: unclosed.col_u16 },
+                end: Position { line: unclosed.line, character: unclosed.col_u16 + 1 },
+            },
+            severity: .Error,
+            code: "unclosed-bracket",
+            source: SERVER_NAME,
+            message: "Unclosed '${bracket_name(unclosed.ch)}' opened on line ${unclosed.line + 1}",
+        })
+        s_idx += 1
+    }
+    diags
+}
+
+priv fn match_decl_keyword(b: [u8], pos: u64, end: u64, kw: str) -> Option<u64> {
+    let kb: [u8] = kw
+    if pos + kb.len() >= end {
+        return .None
+    }
+    if !slice_matches_str_at(b, pos, end, kw) {
+        return .None
+    }
+    let after = pos + kb.len()
+    if b[after] != 32 && b[after] != 9 {
+        return .None
+    }
+    let p = after
+    while p < end && (b[p] == 32 || b[p] == 9) {
+        p += 1
+    }
+    .Some(p)
+}
+
+/// Extract top-level / indented `fn`, `struct`, `enum`, `service`, `layer`, and `const` symbols with exact UTF-16 ranges.
+pub fn extract_document_symbols(text: str) -> Vec<DocumentSymbol> {
+    let syms: Vec<DocumentSymbol> = []
+    let b: [u8] = text
+    let n = b.len()
+    let line: u64 = 0
+    let pos: u64 = 0
+
+    while pos <= n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && b[line_end] != 10 && b[line_end] != 13 {
+            line_end += 1
+        }
+
+        // Skip leading indentation
+        let p = line_start
+        while p < line_end && (b[p] == 32 || b[p] == 9) {
+            p += 1
+        }
+        let decl_start = p
+
+        // Skip optional visibility / modifier prefixes (`pub`, `priv`, `linear`)
+        if match_decl_keyword(b, p, line_end, "pub") is .Some(next_p) {
+            p = next_p
+        } else if match_decl_keyword(b, p, line_end, "priv") is .Some(next_p) {
+            p = next_p
+        }
+        if match_decl_keyword(b, p, line_end, "linear") is .Some(next_p) {
+            p = next_p
+        }
+
+        let found_kind: Option<(SymbolKind, u64)> = if match_decl_keyword(b, p, line_end, "fn") is .Some(np) {
+            .Some((.Function, np))
+        } else if match_decl_keyword(b, p, line_end, "struct") is .Some(np) {
+            .Some((.Struct, np))
+        } else if match_decl_keyword(b, p, line_end, "service") is .Some(np) {
+            .Some((.Interface, np))
+        } else if match_decl_keyword(b, p, line_end, "layer") is .Some(np) {
+            .Some((.Class, np))
+        } else if match_decl_keyword(b, p, line_end, "enum") is .Some(np) {
+            .Some((.Enum, np))
+        } else if match_decl_keyword(b, p, line_end, "const") is .Some(np) {
+            .Some((.Constant, np))
+        } else {
+            .None
+        }
+
+        if found_kind is .Some((kind, name_start)) {
+            if name_start < line_end && is_ident_start(b[name_start]) {
+                let name_end = name_start + 1
+                while name_end < line_end && is_ident_cont(b[name_end]) {
+                    name_end += 1
+                }
+                let name = std.text.from_utf8_lossy(b[name_start..name_end])
+                let detail_end = line_end
+                while detail_end > decl_start && (b[detail_end - 1] == 32 || b[detail_end - 1] == 9) {
+                    detail_end -= 1
+                }
+                let detail = std.text.from_utf8_lossy(b[decl_start..detail_end])
+                let decl_start_u16 = line_utf16_col_at_byte(b, line_start, decl_start)
+                let decl_end_u16 = line_utf16_col_at_byte(b, line_start, detail_end)
+                let sel_start_u16 = line_utf16_col_at_byte(b, line_start, name_start)
+                let sel_end_u16 = line_utf16_col_at_byte(b, line_start, name_end)
+
+                syms.push(DocumentSymbol {
+                    name: name,
+                    detail: detail,
+                    kind: kind,
+                    range: Range {
+                        start: Position { line: line, character: decl_start_u16 },
+                        end: Position { line: line, character: decl_end_u16 },
+                    },
+                    selection_range: Range {
+                        start: Position { line: line, character: sel_start_u16 },
+                        end: Position { line: line, character: sel_end_u16 },
+                    },
+                })
+            }
+        }
+
+        if line_end >= n {
+            break
+        }
+        if b[line_end] == 13 && line_end + 1 < n && b[line_end + 1] == 10 {
+            pos = line_end + 2
+        } else {
+            pos = line_end + 1
+        }
+        line += 1
+    }
+    syms
+}
+
+priv fn identifier_at_position(text: str, pos: Position) -> Option<(str, Range)> {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 {
+        return .None
+    }
+    let off = utf16_pos_to_utf8_offset(text, pos)
+    let probe = if off < n && is_ident_cont(b[off]) {
+        off
+    } else if off > 0 && is_ident_cont(b[off - 1]) {
+        off - 1
+    } else {
+        return .None
+    }
+    let start = probe
+    while start > 0 && is_ident_cont(b[start - 1]) {
+        start -= 1
+    }
+    let end = probe + 1
+    while end < n && is_ident_cont(b[end]) {
+        end += 1
+    }
+    if !is_ident_start(b[start]) {
+        return .None
+    }
+    let word = std.text.from_utf8_lossy(b[start..end])
+    let r = Range {
+        start: utf8_offset_to_utf16_pos(text, start),
+        end: utf8_offset_to_utf16_pos(text, end),
+    }
+    .Some((word, r))
+}
+
+priv fn blood_keyword_doc(word: str) -> Option<str> {
+    match word {
+        "service" => .Some("**`service`** — Declares an algebraic effect / capability interface injected at compile time via `provide { ... }`.")
+        "layer" => .Some("**`layer`** — Implements a `service` capability handler (production I/O, in-memory test mock, or fail-closed sandbox).")
+        "provide" => .Some("**`provide { Layer } { ... }`** — Binds one or more effect layers for a lexical scope.")
+        "needs" => .Some("**`needs { Effect }`** — Declares compile-time algebraic effect capabilities required by a function.")
+        "fails" => .Some("**`fails { Error }`** — Declares typed error channels propagated with `?`, `??`, or `catch`.")
+        "fn" => .Some("**`fn`** — Declares a Blood function (`pub fn` exported, `priv fn` module-private).")
+        "struct" => .Some("**`struct`** — Value record type; use `@derive(Copy)` or `linear struct` for ownership control.")
+        "enum" => .Some("**`enum`** — Algebraic sum type supporting unit and structured record variants.")
+        "verify" => .Some("**`verify.property`** — Seeded property-based testing with deterministic shrinking (`pkg/verify`).")
+        _ => .None
+    }
+}
+
+/// Compute hover markdown at `(pos.line, pos.character)` using extracted symbols + Blood keyword docs.
+pub fn hover_at_position(text: str, pos: Position) -> Option<HoverResult> {
+    let found = identifier_at_position(text, pos)
+    let (word, word_range) = match found {
+        .None => return .None
+        .Some(pair) => pair
+    }
+    let syms = extract_document_symbols(text)
+    let i: u64 = 0
+    while i < syms.len() {
+        let sym = syms[i]
+        if sym.name == word {
+            let kind_lbl = symbol_kind_label(sym.kind)
+            let line_1 = sym.selection_range.start.line + 1
+            let md = "```blood\n${sym.detail}\n```\n\nDeclared as **`${kind_lbl}`** on line ${line_1}."
+            return .Some(HoverResult { markdown: md, range: word_range })
+        }
+        i += 1
+    }
+    if blood_keyword_doc(word) is .Some(kw_doc) {
+        return .Some(HoverResult { markdown: kw_doc, range: word_range })
+    }
+    .None
+}
+
+/// Compute prefix-filtered completion items (document symbols + Blood 0.0.28 keywords).
+pub fn completions_at_position(text: str, pos: Position) -> Vec<CompletionItem> {
+    let b: [u8] = text
+    let off = utf16_pos_to_utf8_offset(text, pos)
+    let start = off
+    while start > 0 && is_ident_cont(b[start - 1]) {
+        start -= 1
+    }
+    let prefix = if start < off {
+        std.text.from_utf8_lossy(b[start..off])
+    } else {
+        ""
+    }
+
+    let items: Vec<CompletionItem> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Symbols defined in the current document
+    let syms = extract_document_symbols(text)
+    let i: u64 = 0
+    while i < syms.len() {
+        let sym = syms[i]
+        if (prefix.is_empty() || sym.name.starts_with(prefix)) && !seen.contains(sym.name) {
+            let _ = seen.insert(sym.name.clone())
+            let comp_kind: u64 = match sym.kind {
+                .Function => 3
+                .Struct => 22
+                .Enum => 13
+                .Interface => 8
+                .Class => 7
+                .Constant => 21
+            }
+            items.push(CompletionItem {
+                label: sym.name.clone(),
+                kind: comp_kind,
+                detail: sym.detail.clone(),
+            })
+        }
+        i += 1
+    }
+
+    // 2. Core Blood language keywords
+    let keywords: Vec<(str, str)> = []
+    keywords.push(("service", "Blood algebraic effect interface"))
+    keywords.push(("layer", "Blood capability layer implementation"))
+    keywords.push(("provide", "Scoped effect handler binding"))
+    keywords.push(("needs", "Compile-time effect requirement clause"))
+    keywords.push(("fails", "Typed error channel clause"))
+    keywords.push(("fn", "Function declaration"))
+    keywords.push(("struct", "Record type declaration"))
+    keywords.push(("enum", "Algebraic sum type declaration"))
+    keywords.push(("pub", "Public visibility modifier"))
+    keywords.push(("verify", "Property-based testing package"))
+
+    let k: u64 = 0
+    while k < keywords.len() {
+        let (kw, desc) = keywords[k]
+        if (prefix.is_empty() || kw.starts_with(prefix)) && !seen.contains(kw) {
+            let _ = seen.insert(kw.clone())
+            items.push(CompletionItem {
+                label: kw.clone(),
+                kind: 14,
+                detail: desc.clone(),
+            })
+        }
+        k += 1
+    }
+    items
+}
+
+/// Locate the definition range of the identifier at `pos` inside the same document.
+pub fn definition_at_position(text: str, pos: Position) -> Option<Range> {
+    let found = identifier_at_position(text, pos)
+    let (word, _) = match found {
+        .None => return .None
+        .Some(pair) => pair
+    }
+    let syms = extract_document_symbols(text)
+    let i: u64 = 0
+    while i < syms.len() {
+        if syms[i].name == word {
+            return .Some(syms[i].selection_range)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ============================================================================
+// JSON Serialization Helpers (Zero-Dependency, RFC 8259 Exact)
+// ============================================================================
+
+priv fn push_request_id(mut out: std.bytes.Bytes, id: RequestId) {
+    match id {
+        .None => out.push_str("null")
+        .Int(v) => out.push_i64(v)
+        .Str(s) => std.json.push_str(mut out, s)
+    }
+}
+
+priv fn push_position_json(mut out: std.bytes.Bytes, p: Position) {
+    out.push_str("{\"line\":")
+    out.push_u64(p.line)
+    out.push_str(",\"character\":")
+    out.push_u64(p.character)
+    out.push_byte(125)
+}
+
+priv fn push_range_json(mut out: std.bytes.Bytes, r: Range) {
+    out.push_str("{\"start\":")
+    push_position_json(mut out, r.start)
+    out.push_str(",\"end\":")
+    push_position_json(mut out, r.end)
+    out.push_byte(125)
+}
+
+priv fn push_diagnostics_array_json(mut out: std.bytes.Bytes, diags: Vec<Diagnostic>) {
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < diags.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let d = diags[i]
+        out.push_str("{\"range\":")
+        push_range_json(mut out, d.range)
+        out.push_str(",\"severity\":")
+        out.push_u64(severity_code(d.severity))
+        out.push_str(",\"code\":")
+        std.json.push_str(mut out, d.code)
+        out.push_str(",\"source\":")
+        std.json.push_str(mut out, d.source)
+        out.push_str(",\"message\":")
+        std.json.push_str(mut out, d.message)
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+}
+
+pub fn encode_jsonrpc_error(id: RequestId, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn encode_publish_diagnostics(uri: str, version: i64, diags: Vec<Diagnostic>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    std.json.push_str(mut out, uri)
+    out.push_str(",\"version\":")
+    out.push_i64(version)
+    out.push_str(",\"diagnostics\":")
+    push_diagnostics_array_json(mut out, diags)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn encode_initialize_result(id: RequestId) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":2,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"definitionProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":")
+    std.json.push_str(mut out, SERVER_NAME)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, SERVER_VERSION)
+    out.push_str("}}}")
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Typed JSON-RPC 2.0 / LSP 3.17 Request Parsing & Stateful Server Engine
+// ============================================================================
+
+pub struct LspServer {
+    pub initialized: bool,
+    pub shutdown_requested: bool,
+    pub exit_requested: bool,
+    pub exit_code: u8,
+    pub documents: Map<str, TextDocument>,
+    pub cancelled_ids: Vec<str>,
+}
+
+pub fn new_server() -> LspServer {
+    LspServer {
+        initialized: false,
+        shutdown_requested: false,
+        exit_requested: false,
+        exit_code: 0,
+        documents: Map.new(),
+        cancelled_ids: [],
+    }
+}
+
+priv fn parse_request_id(root: std.json.Cursor) -> (bool, RequestId) fails { LspError } {
+    let id_opt = try { root.opt_field("id")? } catch {
+        e => fail .BadJson { detail: "malformed id field: $e" }
+    }
+    match id_opt {
+        .None => (false, .None)
+        .Some(c) => {
+            let k = try { c.kind()? } catch {
+                e => fail .BadJson { detail: "invalid id token: $e" }
+            }
+            match k {
+                .Number => {
+                    let v = try { c.as_i64()? } catch {
+                        _ => fail .InvalidParams { detail: "id number must fit signed 64-bit integer" }
+                    }
+                    (true, .Int(v))
+                }
+                .Str => {
+                    let s = try { c.as_str()? } catch {
+                        _ => fail .BadJson { detail: "invalid id string" }
+                    }
+                    (true, .Str(s))
+                }
+                .Null => (true, .None)
+                _ => fail .InvalidParams { detail: "JSON-RPC id must be number, string, or null" }
+            }
+        }
+    }
+}
+
+priv fn parse_position_cursor(c: std.json.Cursor) -> Position fails { LspError } {
+    let k = try { c.kind()? } catch { _ => fail .InvalidParams { detail: "invalid position JSON" } }
+    if k != .Object {
+        fail .InvalidParams { detail: "position must be an object" }
+    }
+    let line = try { c.field("line")?.as_u64()? } catch {
+        _ => fail .InvalidParams { detail: "position requires non-negative integer 'line'" }
+    }
+    let character = try { c.field("character")?.as_u64()? } catch {
+        _ => fail .InvalidParams { detail: "position requires non-negative integer 'character'" }
+    }
+    Position { line: line, character: character }
+}
+
+priv fn parse_range_cursor(c: std.json.Cursor) -> Range fails { LspError } {
+    let k = try { c.kind()? } catch { _ => fail .InvalidParams { detail: "invalid range JSON" } }
+    if k != .Object {
+        fail .InvalidParams { detail: "range must be an object" }
+    }
+    let start_c = try { c.field("start")? } catch {
+        _ => fail .InvalidParams { detail: "range missing 'start'" }
+    }
+    let end_c = try { c.field("end")? } catch {
+        _ => fail .InvalidParams { detail: "range missing 'end'" }
+    }
+    Range {
+        start: parse_position_cursor(start_c)?,
+        end: parse_position_cursor(end_c)?,
+    }
+}
+
+priv fn parse_content_changes_cursor(arr: std.json.Cursor) -> Vec<TextDocumentContentChangeEvent> fails { LspError } {
+    let k = try { arr.kind()? } catch { _ => fail .InvalidParams { detail: "invalid contentChanges" } }
+    if k != .Array {
+        fail .InvalidParams { detail: "contentChanges must be an array" }
+    }
+    let changes: Vec<TextDocumentContentChangeEvent> = []
+    let cur = arr
+    loop {
+        let elem_opt = try { cur.next_elem()? } catch {
+            e => fail .InvalidParams { detail: "malformed contentChange element: $e" }
+        }
+        match elem_opt {
+            .None => break
+            .Some(el) => {
+                let text = try { el.field("text")?.as_str()? } catch {
+                    _ => fail .InvalidParams { detail: "contentChange requires string 'text'" }
+                }
+                let range_opt = try { el.opt_field("range")? } catch {
+                    _ => fail .InvalidParams { detail: "invalid 'range' in contentChange" }
+                }
+                match range_opt {
+                    .None => {
+                        changes.push(TextDocumentContentChangeEvent {
+                            has_range: false,
+                            range: Range {
+                                start: Position { line: 0, character: 0 },
+                                end: Position { line: 0, character: 0 },
+                            },
+                            text: text,
+                        })
+                    }
+                    .Some(rc) => {
+                        let rk = try { rc.kind()? } catch { _ => fail .InvalidParams { detail: "invalid range kind" } }
+                        if rk == .Null {
+                            changes.push(TextDocumentContentChangeEvent {
+                                has_range: false,
+                                range: Range {
+                                    start: Position { line: 0, character: 0 },
+                                    end: Position { line: 0, character: 0 },
+                                },
+                                text: text,
+                            })
+                        } else {
+                            let r = parse_range_cursor(rc)?
+                            changes.push(TextDocumentContentChangeEvent {
+                                has_range: true,
+                                range: r,
+                                text: text,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// Dispatch one decoded JSON-RPC 2.0 LSP 3.17 message against `server` using `AnalyzerCap`.
+/// Returns zero or more JSON-RPC payload strings (responses or server notifications).
+pub fn dispatch_lsp_message(mut server: LspServer, payload: str) -> Vec<str> needs { AnalyzerCap } {
+    let replies: Vec<str> = []
+    let raw: [u8] = payload
+
+    // Validate complete RFC 8259 JSON syntax (reject trailing garbage or truncated objects)
+    let validator = std.json.Cursor.new(raw)
+    let doc_opt = try { validator.next_doc()? } catch {
+        e => {
+            replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: $e"))
+            return replies
+        }
+    }
+    let root = match doc_opt {
+        .None => {
+            replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: empty JSON payload"))
+            return replies
+        }
+        .Some(c) => c
+    }
+    let extra_opt = try { validator.next_doc()? } catch {
+        e => {
+            replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: trailing garbage: $e"))
+            return replies
+        }
+    }
+    if extra_opt.is_some() {
+        replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: trailing JSON document in single LSP frame"))
+        return replies
+    }
+
+    let root_kind = try { root.kind()? } catch {
+        _ => {
+            replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: invalid root token"))
+            return replies
+        }
+    }
+    if root_kind != .Object {
+        replies.push(encode_jsonrpc_error(.None, -32600, "Invalid Request: root must be a JSON object"))
+        return replies
+    }
+
+    let (has_id, req_id) = try { parse_request_id(root)? } catch {
+        LspError.InvalidParams { detail } => {
+            replies.push(encode_jsonrpc_error(.None, -32600, "Invalid Request: ${detail}"))
+            return replies
+        }
+        _ => {
+            replies.push(encode_jsonrpc_error(.None, -32700, "Parse error: malformed request id"))
+            return replies
+        }
+    }
+
+    let ver_opt = try { root.opt_str("jsonrpc")? } catch { _ => .None }
+    match ver_opt {
+        .Some(v) => {
+            if v != "2.0" {
+                replies.push(encode_jsonrpc_error(req_id, -32600, "Invalid Request: jsonrpc must be \"2.0\""))
+                return replies
+            }
+        }
+        .None => {
+            replies.push(encode_jsonrpc_error(req_id, -32600, "Invalid Request: missing \"jsonrpc\":\"2.0\""))
+            return replies
+        }
+    }
+
+    let method_opt = try { root.opt_str("method")? } catch { _ => .None }
+    let method = match method_opt {
+        .Some(m) => m
+        .None => {
+            replies.push(encode_jsonrpc_error(req_id, -32600, "Invalid Request: missing string 'method'"))
+            return replies
+        }
+    }
+
+    // LSP 3.17 lifecycle: after `shutdown`, only `exit` is valid
+    if server.shutdown_requested && method != "exit" {
+        if has_id {
+            replies.push(encode_jsonrpc_error(req_id, -32600, "Invalid Request: server has been shut down"))
+        }
+        return replies
+    }
+
+    // LSP 3.17 lifecycle: before `initialize`, requests return -32002 (ServerNotInitialized)
+    // and notifications other than `exit` are silently dropped
+    if !server.initialized && method != "initialize" && method != "exit" {
+        if has_id {
+            replies.push(encode_jsonrpc_error(req_id, -32002, "Server not initialized"))
+        }
+        return replies
+    }
+
+    match method {
+        "initialize" => {
+            if server.initialized {
+                if has_id {
+                    replies.push(encode_jsonrpc_error(req_id, -32600, "Invalid Request: server is already initialized"))
+                }
+                return replies
+            }
+            server.initialized = true
+            if has_id {
+                replies.push(encode_initialize_result(req_id))
+            }
+        }
+        "initialized" => {
+            server.initialized = true
+        }
+        "shutdown" => {
+            server.shutdown_requested = true
+            if has_id {
+                let out = std.bytes.Bytes.with_capacity(64)
+                out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                push_request_id(mut out, req_id)
+                out.push_str(",\"result\":null}")
+                replies.push(out.into_str_lossy())
+            }
+        }
+        "exit" => {
+            server.exit_requested = true
+            server.exit_code = if server.shutdown_requested { 0u8 } else { 1u8 }
+        }
+        "$/cancelRequest" => {
+            let p_opt = try { root.opt_field("params")? } catch { _ => .None }
+            if p_opt is .Some(p) {
+                let cid_opt = try { p.opt_field("id")? } catch { _ => .None }
+                if cid_opt is .Some(cid) {
+                    let k = try { cid.kind()? } catch { _ => .Null }
+                    match k {
+                        .Number => {
+                            let n_id = try { cid.as_i64()? } catch { _ => 0 }
+                            server.cancelled_ids.push("${n_id}")
+                        }
+                        .Str => {
+                            let s_id = try { cid.as_str()? } catch { _ => "" }
+                            server.cancelled_ids.push(s_id)
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        "textDocument/didOpen" => {
+            let res = try {
+                let params = root.field("params")?
+                let td = params.field("textDocument")?
+                let uri = td.field("uri")?.as_str()?
+                let lang = td.str_or("languageId", "blood")?
+                let version = td.i64_or("version", 1)?
+                let text = td.field("text")?.as_str()?
+                let doc = TextDocument {
+                    uri: uri.clone(),
+                    language_id: lang,
+                    version: version,
+                    text: text.clone(),
+                }
+                let _ = server.documents.insert(uri.clone(), doc)
+                let diags = AnalyzerCap.analyze_diagnostics(text)
+                replies.push(encode_publish_diagnostics(uri, version, diags))
+                true
+            } catch {
+                _ => false
+            }
+            if !res && has_id {
+                replies.push(encode_jsonrpc_error(req_id, -32602, "Invalid params for textDocument/didOpen"))
+            }
+        }
+        "textDocument/didChange" => {
+            let err_msg: Option<str> = try {
+                let params = try { root.field("params")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing params" }
+                }
+                let td = try { params.field("textDocument")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument" }
+                }
+                let uri = try { td.field("uri")?.as_str()? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument.uri" }
+                }
+                let version = try { td.i64_or("version", 1)? } catch {
+                    _ => fail LspError.InvalidParams { detail: "invalid textDocument.version" }
+                }
+                let cc = try { params.field("contentChanges")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing contentChanges" }
+                }
+                let changes = parse_content_changes_cursor(cc)?
+                let existing = match server.documents.lookup(uri) {
+                    .Some(d) => d
+                    .None => TextDocument {
+                        uri: uri.clone(),
+                        language_id: "blood",
+                        version: 0,
+                        text: "",
+                    }
+                }
+                let _ = apply_content_changes(mut existing, changes)?
+                existing.version = version
+                let updated_text = existing.text.clone()
+                let _ = server.documents.insert(uri.clone(), existing)
+                let diags = AnalyzerCap.analyze_diagnostics(updated_text)
+                replies.push(encode_publish_diagnostics(uri, version, diags))
+                .None
+            } catch {
+                LspError.InvalidParams { detail } => .Some(detail)
+                _ => .Some("invalid textDocument/didChange params")
+            }
+            if err_msg is .Some(msg) {
+                if has_id {
+                    replies.push(encode_jsonrpc_error(req_id, -32602, "Invalid params: ${msg}"))
+                }
+            }
+        }
+        "textDocument/didClose" => {
+            let _ = try {
+                let params = root.field("params")?
+                let uri = params.field("textDocument")?.field("uri")?.as_str()?
+                let _ = server.documents.remove(uri)
+                let empty_diags: Vec<Diagnostic> = []
+                replies.push(encode_publish_diagnostics(uri, 0, empty_diags))
+                true
+            } catch {
+                _ => false
+            }
+        }
+        "textDocument/hover" => {
+            let out_opt: Option<str> = try {
+                let params = try { root.field("params")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing params" }
+                }
+                let uri = try { params.field("textDocument")?.field("uri")?.as_str()? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument.uri" }
+                }
+                let pos_c = try { params.field("position")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing position" }
+                }
+                let pos = parse_position_cursor(pos_c)?
+                let out = std.bytes.Bytes.with_capacity(256)
+                out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                push_request_id(mut out, req_id)
+                out.push_str(",\"result\":")
+                match server.documents.lookup(uri) {
+                    .None => out.push_str("null")
+                    .Some(doc) => {
+                        match AnalyzerCap.hover_symbol(doc.text, pos) {
+                            .None => out.push_str("null")
+                            .Some(h) => {
+                                out.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+                                std.json.push_str(mut out, h.markdown)
+                                out.push_str("},\"range\":")
+                                push_range_json(mut out, h.range)
+                                out.push_byte(125)
+                            }
+                        }
+                    }
+                }
+                out.push_byte(125)
+                .Some(out.into_str_lossy())
+            } catch {
+                LspError.InvalidParams { detail } => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params: ${detail}"))
+                _ => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params for textDocument/hover"))
+            }
+            if has_id {
+                if out_opt is .Some(r) {
+                    replies.push(r)
+                }
+            }
+        }
+        "textDocument/completion" => {
+            let out_opt: Option<str> = try {
+                let params = try { root.field("params")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing params" }
+                }
+                let uri = try { params.field("textDocument")?.field("uri")?.as_str()? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument.uri" }
+                }
+                let pos_c = try { params.field("position")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing position" }
+                }
+                let pos = parse_position_cursor(pos_c)?
+                let items = match server.documents.lookup(uri) {
+                    .None => AnalyzerCap.complete_symbols("", pos)
+                    .Some(doc) => AnalyzerCap.complete_symbols(doc.text, pos)
+                }
+                let out = std.bytes.Bytes.with_capacity(512)
+                out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                push_request_id(mut out, req_id)
+                out.push_str(",\"result\":{\"isIncomplete\":false,\"items\":[")
+                let i: u64 = 0
+                while i < items.len() {
+                    if i > 0 {
+                        out.push_byte(44)
+                    }
+                    let it = items[i]
+                    out.push_str("{\"label\":")
+                    std.json.push_str(mut out, it.label)
+                    out.push_str(",\"kind\":")
+                    out.push_u64(it.kind)
+                    out.push_str(",\"detail\":")
+                    std.json.push_str(mut out, it.detail)
+                    out.push_byte(125)
+                    i += 1
+                }
+                out.push_str("]}}")
+                .Some(out.into_str_lossy())
+            } catch {
+                LspError.InvalidParams { detail } => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params: ${detail}"))
+                _ => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params for textDocument/completion"))
+            }
+            if has_id {
+                if out_opt is .Some(r) {
+                    replies.push(r)
+                }
+            }
+        }
+        "textDocument/documentSymbol" => {
+            let out_opt: Option<str> = try {
+                let params = try { root.field("params")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing params" }
+                }
+                let uri = try { params.field("textDocument")?.field("uri")?.as_str()? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument.uri" }
+                }
+                let syms: Vec<DocumentSymbol> = match server.documents.lookup(uri) {
+                    .None => []
+                    .Some(doc) => AnalyzerCap.extract_symbols(doc.text)
+                }
+                let out = std.bytes.Bytes.with_capacity(512)
+                out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                push_request_id(mut out, req_id)
+                out.push_str(",\"result\":[")
+                let i: u64 = 0
+                while i < syms.len() {
+                    if i > 0 {
+                        out.push_byte(44)
+                    }
+                    let sym = syms[i]
+                    out.push_str("{\"name\":")
+                    std.json.push_str(mut out, sym.name)
+                    out.push_str(",\"detail\":")
+                    std.json.push_str(mut out, sym.detail)
+                    out.push_str(",\"kind\":")
+                    out.push_u64(symbol_kind_code(sym.kind))
+                    out.push_str(",\"range\":")
+                    push_range_json(mut out, sym.range)
+                    out.push_str(",\"selectionRange\":")
+                    push_range_json(mut out, sym.selection_range)
+                    out.push_byte(125)
+                    i += 1
+                }
+                out.push_str("]}")
+                .Some(out.into_str_lossy())
+            } catch {
+                LspError.InvalidParams { detail } => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params: ${detail}"))
+                _ => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params for textDocument/documentSymbol"))
+            }
+            if has_id {
+                if out_opt is .Some(r) {
+                    replies.push(r)
+                }
+            }
+        }
+        "textDocument/definition" => {
+            let out_opt: Option<str> = try {
+                let params = try { root.field("params")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing params" }
+                }
+                let uri = try { params.field("textDocument")?.field("uri")?.as_str()? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing textDocument.uri" }
+                }
+                let pos_c = try { params.field("position")? } catch {
+                    _ => fail LspError.InvalidParams { detail: "missing position" }
+                }
+                let pos = parse_position_cursor(pos_c)?
+                let out = std.bytes.Bytes.with_capacity(256)
+                out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                push_request_id(mut out, req_id)
+                out.push_str(",\"result\":")
+                match server.documents.lookup(uri) {
+                    .None => out.push_str("null")
+                    .Some(doc) => {
+                        match definition_at_position(doc.text, pos) {
+                            .None => out.push_str("null")
+                            .Some(r) => {
+                                out.push_str("{\"uri\":")
+                                std.json.push_str(mut out, uri)
+                                out.push_str(",\"range\":")
+                                push_range_json(mut out, r)
+                                out.push_byte(125)
+                            }
+                        }
+                    }
+                }
+                out.push_byte(125)
+                .Some(out.into_str_lossy())
+            } catch {
+                LspError.InvalidParams { detail } => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params: ${detail}"))
+                _ => .Some(encode_jsonrpc_error(req_id, -32602, "Invalid params for textDocument/definition"))
+            }
+            if has_id {
+                if out_opt is .Some(r) {
+                    replies.push(r)
+                }
+            }
+        }
+        _ => {
+            if has_id {
+                replies.push(encode_jsonrpc_error(req_id, -32601, "Method not found: ${method}"))
+            }
+        }
+    }
+    replies
+}
+
+/// Process a batch of one or more `Content-Length` framed LSP 3.17 messages and write
+/// `Content-Length` framed replies into `out`. Used by the zero-import WASM `lsp_dispatch` export.
+pub fn dispatch_lsp_stream_bytes(input: [u8], mut out: std.bytes.Bytes) {
+    let stream = new_stream_buffer()
+    stream_push_chunk(mut stream, input)
+    let server = new_server()
+
+    provide { BloodSnippetAnalyzerCap, DeniedWorkspaceFsCap } {
+        loop {
+            let next_res: (u64, str) = try {
+                match stream_try_next_frame(mut stream)? {
+                    .None => (0, "")
+                    .Some(payload) => (1, payload)
+                }
+            } catch {
+                LspError.InvalidHeader { detail } => (2, "Invalid LSP framing header: ${detail}")
+                LspError.FrameTooLarge { declared, max } => (2, "LSP frame too large: ${declared} bytes exceeds ${max} byte cap")
+                LspError.InvalidUtf8 { detail } => (2, "Invalid UTF-8 frame payload: ${detail}")
+                _ => (2, "Malformed LSP stream frame")
+            }
+
+            if next_res.0 == 0 {
+                if stream_pending_bytes(stream) > 0 {
+                    let err_json = encode_jsonrpc_error(
+                        .None,
+                        -32700,
+                        "Incomplete LSP Content-Length frame (${stream_pending_bytes(stream)} trailing bytes)",
+                    )
+                    encode_lsp_frame_into(err_json, mut out)
+                }
+                break
+            }
+            if next_res.0 == 2 {
+                let err_json = encode_jsonrpc_error(.None, -32700, next_res.1)
+                encode_lsp_frame_into(err_json, mut out)
+                break
+            }
+
+            let replies = dispatch_lsp_message(mut server, next_res.1)
+            let i: u64 = 0
+            while i < replies.len() {
+                encode_lsp_frame_into(replies[i], mut out)
+                i += 1
+            }
+            if server.exit_requested {
+                break
+            }
+        }
+    }
+}
+
+/// Apply JSON-encoded UTF-16 incremental or full edits to a source text buffer and emit
+/// structured offset telemetry + updated diagnostics. Used by WASM `lsp_apply_edits`.
+/// Input JSON: `{"text": "...", "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {...}}, "text": "..."}]}`
+pub fn apply_edits_json(input: [u8], mut out: std.bytes.Bytes) {
+    let validator = std.json.Cursor.new(input)
+    let doc_opt = try { validator.next_doc()? } catch {
+        e => {
+            out.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut out, "Invalid JSON input: $e")
+            out.push_byte(125)
+            return
+        }
+    }
+    let root = match doc_opt {
+        .None => {
+            out.push_str("{\"ok\":false,\"error\":\"Empty JSON input\"}")
+            return
+        }
+        .Some(c) => c
+    }
+
+    let ok_res: Option<str> = try {
+        let initial_text = try { root.field("text")?.as_str()? } catch {
+            _ => fail LspError.InvalidParams { detail: "missing string field 'text'" }
+        }
+        let edits_c = try { root.field("edits")? } catch {
+            _ => fail LspError.InvalidParams { detail: "missing array field 'edits'" }
+        }
+        let changes = parse_content_changes_cursor(edits_c)?
+        let doc = TextDocument {
+            uri: "file:///playground/main.blood",
+            language_id: "blood",
+            version: 1,
+            text: initial_text,
+        }
+        let steps = apply_content_changes(mut doc, changes)?
+        let diags = analyze_diagnostics(doc.text)
+
+        out.push_str("{\"ok\":true,\"text\":")
+        std.json.push_str(mut out, doc.text)
+        out.push_str(",\"utf8Bytes\":")
+        out.push_u64(doc.text.len())
+        out.push_str(",\"utf16CodeUnits\":")
+        out.push_u64(count_utf16_units(doc.text))
+        out.push_str(",\"lineCount\":")
+        out.push_u64(count_lines(doc.text))
+        out.push_str(",\"steps\":[")
+        let i: u64 = 0
+        while i < steps.len() {
+            if i > 0 {
+                out.push_byte(44)
+            }
+            let st = steps[i]
+            out.push_str("{\"index\":")
+            out.push_u64(st.index)
+            out.push_str(",\"fullDocument\":")
+            out.push_str(if st.full_document { "true" } else { "false" })
+            out.push_str(",\"start\":{\"line\":")
+            out.push_u64(st.start_line)
+            out.push_str(",\"character\":")
+            out.push_u64(st.start_character)
+            out.push_str(",\"utf8Byte\":")
+            out.push_u64(st.start_byte)
+            out.push_str("},\"end\":{\"line\":")
+            out.push_u64(st.end_line)
+            out.push_str(",\"character\":")
+            out.push_u64(st.end_character)
+            out.push_str(",\"utf8Byte\":")
+            out.push_u64(st.end_byte)
+            out.push_str("},\"removedBytes\":")
+            out.push_u64(st.removed_bytes)
+            out.push_str(",\"insertedBytes\":")
+            out.push_u64(st.inserted_bytes)
+            out.push_str(",\"replacementUtf16Units\":")
+            out.push_u64(st.replacement_utf16_units)
+            out.push_byte(125)
+            i += 1
+        }
+        out.push_str("],\"diagnostics\":")
+        push_diagnostics_array_json(mut out, diags)
+        out.push_byte(125)
+        .None
+    } catch {
+        LspError.InvalidParams { detail } => .Some(detail)
+        _ => .Some("failed to apply UTF-16 edits")
+    }
+
+    if ok_res is .Some(err) {
+        out.clear()
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, err)
+        out.push_byte(125)
+    }
+}
+
+// ============================================================================
+// Concrete Transport Layers & Stdio LSP Server Loop
+// ============================================================================
+
+priv fn stdio_transport_try_next(state: std.sync.Shared<std.sync.Mutex<LspStreamBuffer>>) -> Option<str> fails { LspError } {
+    std.sync.Shared.with_mutex(state) { mut stream =>
+        stream_try_next_frame(mut stream)?
+    }
+}
+
+priv fn stdio_transport_push_chunk(state: std.sync.Shared<std.sync.Mutex<LspStreamBuffer>>, chunk: [u8]) {
+    std.sync.Shared.with_mutex(state) { mut stream =>
+        stream_push_chunk(mut stream, chunk)
+    }
+}
+
+priv fn stdio_transport_pending(state: std.sync.Shared<std.sync.Mutex<LspStreamBuffer>>) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut stream =>
+        stream_pending_bytes(stream)
+    }
+}
+
+priv fn release_stream_state(move s: std.sync.Shared<std.sync.Mutex<LspStreamBuffer>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Real stateful LSP `Content-Length` transport layered over Blood's `std.sys.Stdio` effect.
+/// Persists unread trailing bytes from coalesced/pipelined `Stdio.read_in` chunks across `read_frame()` calls.
+pub layer StdioLspTransport: LspTransport needs { std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<LspStreamBuffer>> =
+        std.sync.Shared.new_mutex<LspStreamBuffer>(new_stream_buffer())
+    defer release_stream_state(move state)
+
+    fn read_frame() -> str fails { LspError } {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        loop {
+            let parsed = stdio_transport_try_next(state)?
+            if parsed is .Some(frame) {
+                return frame
+            }
+            chunk.clear()
+            let n = try {
+                std.sys.Stdio.read_in(mut chunk)?
+            } catch {
+                e => fail .IoError { detail: "stdio read failed: $e" }
+            }
+            if n == 0 {
+                if stdio_transport_pending(state) == 0 {
+                    fail .TransportClosed
+                }
+                fail .InvalidHeader { detail: "unexpected EOF mid-LSP frame" }
+            }
+            stdio_transport_push_chunk(state, chunk.view_of())
+        }
+    }
+
+    fn write_frame(payload: str) -> () fails { LspError } {
+        let framed = std.bytes.Bytes.with_capacity(payload.len() + 32)
+        encode_lsp_frame_into(payload, mut framed)
+        try {
+            std.sys.Stdio.write_out(framed.view_of())?
+        } catch {
+            e => fail .IoError { detail: "stdio write failed: $e" }
+        }
+    }
+}
+
+/// Pure in-memory deterministic `LspTransport` layer for effect-isolated unit tests (zero host I/O).
+pub layer InMemoryLspTransport: LspTransport {
+    fn read_frame() -> str fails { LspError } {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}"
+    }
+    fn write_frame(_payload: str) -> () fails { LspError } {
+        ()
+    }
+}
+
+/// Serve a single frame through an abstract `LspTransport` + `AnalyzerCap` effect boundary.
+pub fn serve_one_transport_frame(mut server: LspServer) -> u64 needs { LspTransport, AnalyzerCap } fails { LspError } {
+    let payload = LspTransport.read_frame()?
+    let replies = dispatch_lsp_message(mut server, payload)
+    let i: u64 = 0
+    while i < replies.len() {
+        LspTransport.write_frame(replies[i])?
+        i += 1
+    }
+    replies.len()
+}
+
+/// Run a complete, pipelining-safe LSP 3.17 server over `std.sys.Stdio` until `exit` or EOF.
+/// Returns the LSP 3.17 exit code (`0` after clean `shutdown`+`exit` or EOF, `1` on unshut `exit`).
+pub fn serve_stdio_lsp() -> u8 needs { std.sys.Stdio, AnalyzerCap } fails { LspError } {
+    let stream = new_stream_buffer()
+    let server = new_server()
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let out_buf = std.bytes.Bytes.with_capacity(1024)
+
+    loop {
+        // Drain all complete frames already buffered before reading more bytes from stdio
+        loop {
+            let next_res: (u64, str) = try {
+                match stream_try_next_frame(mut stream)? {
+                    .None => (0, "")
+                    .Some(payload) => (1, payload)
+                }
+            } catch {
+                LspError.InvalidHeader { detail } => (2, "Invalid LSP header: ${detail}")
+                LspError.FrameTooLarge { declared, max } => (2, "LSP frame ${declared} exceeds max ${max}")
+                LspError.InvalidUtf8 { detail } => (2, "Invalid UTF-8 frame: ${detail}")
+                _ => (2, "Malformed LSP frame")
+            }
+
+            if next_res.0 == 0 {
+                break
+            }
+            if next_res.0 == 2 {
+                out_buf.clear()
+                let err_json = encode_jsonrpc_error(.None, -32700, next_res.1)
+                encode_lsp_frame_into(err_json, mut out_buf)
+                try {
+                    std.sys.Stdio.write_out(out_buf.view_of())?
+                } catch {
+                    e => fail .IoError { detail: "stdio write failed: $e" }
+                }
+                return 1u8
+            }
+
+            let replies = dispatch_lsp_message(mut server, next_res.1)
+            let i: u64 = 0
+            while i < replies.len() {
+                out_buf.clear()
+                encode_lsp_frame_into(replies[i], mut out_buf)
+                try {
+                    std.sys.Stdio.write_out(out_buf.view_of())?
+                } catch {
+                    e => fail .IoError { detail: "stdio write failed: $e" }
+                }
+                i += 1
+            }
+
+            if server.exit_requested {
+                return server.exit_code
+            }
+        }
+
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            e => fail .IoError { detail: "stdio read failed: $e" }
+        }
+        if n == 0 {
+            return if server.exit_requested { server.exit_code } else { 0u8 }
+        }
+        stream_push_chunk(mut stream, chunk.view_of())
+    }
+}
+
+// ============================================================================
+// Built-in `blood bench` Microbenchmarks
+// ============================================================================
+
+pub fn bench_frame_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///main.blood\"},\"position\":{\"line\":4,\"character\":12}}}"
+    let framed = std.bytes.Bytes.with_capacity(256)
+    let acc: u64 = 0u64
+    while b.step() {
+        framed.clear()
+        encode_lsp_frame_into(payload, mut framed)
+        let parsed_len: u64 = try {
+            match parse_lsp_frame(framed.view_of())? {
+                .Some((p, _)) => p.len()
+                .None => 0u64
+            }
+        } catch {
+            _ => 0u64
+        }
+        acc = acc.wrapping_add(parsed_len)
+    }
+    acc
+}
+
+pub fn bench_utf16_incremental_edits(mut b: std.perf.Bencher) -> u64 {
+    let base_text = "pub fn greet() {\n    let badge = \"🔥🚀 café 中\"\n    let ok = true\n}\n"
+    let change = TextDocumentContentChangeEvent {
+        has_range: true,
+        range: Range {
+            start: Position { line: 1, character: 17 },
+            end: Position { line: 1, character: 21 },
+        },
+        text: "✨🌟",
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc = TextDocument {
+            uri: "file:///bench.blood",
+            language_id: "blood",
+            version: 1,
+            text: base_text.clone(),
+        }
+        let step_len: u64 = try {
+            let _ = apply_single_change(mut doc, change, 0)?
+            doc.text.len()
+        } catch {
+            _ => 0u64
+        }
+        acc = acc.wrapping_add(step_len)
+    }
+    acc
+}
+
+pub fn bench_lsp_dispatch_did_open(mut b: std.perf.Bencher) -> u64 {
+    let frame = encode_lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///main.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"pub service LspTransport {\\n    fn read_frame() -> str\\n}\\npub fn main() -> u8 { // TODO: wire CLI\\n    0u8\\n}\\n\"}}}")
+    let frame_bytes: [u8] = frame
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let srv = new_server()
+    srv.initialized = true
+    let acc: u64 = 0u64
+    provide { BloodSnippetAnalyzerCap } {
+        while b.step() {
+            out.clear()
+            let parsed = try {
+                parse_lsp_frame(frame_bytes)?
+            } catch {
+                _ => .None
+            }
+            if parsed is .Some((payload, _)) {
+                let replies = dispatch_lsp_message(mut srv, payload)
+                let i: u64 = 0
+                while i < replies.len() {
+                    encode_lsp_frame_into(replies[i], mut out)
+                    i += 1
+                }
+            }
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}

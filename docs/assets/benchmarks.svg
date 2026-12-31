@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="blood-lsp v0.9.0 peer benchmark comparison">
+  <title>blood-lsp v0.9.0 Peer Benchmarks (Windows x64)</title>
+  <rect x="0" y="0" width="880" height="430" rx="10" fill="#090909" stroke="#2a2725" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="36" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="18" font-weight="700">blood-lsp v0.9.0 — Native &amp; Zero-Import WASM vs. Node.js &amp; Python</text>
+  <text x="28" y="56" fill="#a6a29a" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11.5">Windows x64 · Blood 0.0.28 (-O3 / WASM -Oz LTO, 0 imports, 122.9 KiB raw / 43.7 KiB br) · Lower latency is better</text>
+  <line x1="28" y1="70" x2="852" y2="70" stroke="#2a2725" stroke-width="1"/>
+
+  <!-- Panel 1: Content-Length Framing Roundtrip (ns/op, log scale) -->
+  <text x="28" y="98" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700">1. Content-Length Frame Encode + Parse</text>
+  <text x="28" y="114" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="10.5">ns / roundtrip (log scale) · 16.4× faster than Node, 18.2× than Python</text>
+
+  <text x="28" y="142" fill="#ff4157" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood Native</text>
+  <rect x="148" y="130" width="114" height="16" rx="3" fill="#ff4157"/>
+  <text x="270" y="142" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">44.6 ns</text>
+
+  <text x="28" y="168" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Node.js V8</text>
+  <rect x="148" y="156" width="197" height="16" rx="3" fill="#524d47"/>
+  <text x="353" y="168" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">731.9 ns</text>
+
+  <text x="28" y="194" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Python 3</text>
+  <rect x="148" y="182" width="200" height="16" rx="3" fill="#3a3531"/>
+  <text x="356" y="194" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">811.7 ns</text>
+
+  <!-- Panel 2: UTF-16 Surrogate-Pair Incremental Edit (ns/op, log scale) -->
+  <text x="460" y="98" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700">2. UTF-16 Incremental Edit (Emoji Surrogates)</text>
+  <text x="460" y="114" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="10.5">ns / edit (log scale) · Blood UTF-8↔UTF-16 vs Node native UTF-16 &amp; Py</text>
+
+  <text x="460" y="142" fill="#ff4157" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood Native</text>
+  <rect x="580" y="130" width="128" height="16" rx="3" fill="#ff4157"/>
+  <text x="716" y="142" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">161.6 ns</text>
+
+  <text x="460" y="168" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Node.js V8</text>
+  <rect x="580" y="156" width="124" height="16" rx="3" fill="#524d47"/>
+  <text x="712" y="168" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">136.9 ns</text>
+
+  <text x="460" y="194" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Python 3</text>
+  <rect x="580" y="182" width="200" height="16" rx="3" fill="#3a3531"/>
+  <text x="788" y="194" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">2.78 µs</text>
+
+  <line x1="28" y1="224" x2="852" y2="224" stroke="#2a2725" stroke-width="1"/>
+
+  <!-- Panel 3: Full Framed didOpen -> Analyze -> publishDiagnostics -->
+  <text x="28" y="252" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700">3. Framed didOpen → Diagnostics Dispatch</text>
+  <text x="28" y="268" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="10.5">latency / message (log scale) · Native + 0-import WASM + Peers</text>
+
+  <text x="28" y="296" fill="#ff4157" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood Native</text>
+  <rect x="148" y="284" width="159" height="16" rx="3" fill="#ff4157"/>
+  <text x="315" y="296" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">1.16 µs</text>
+
+  <text x="28" y="322" fill="#6cd49c" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood WASM</text>
+  <rect x="148" y="310" width="191" height="16" rx="3" fill="#6cd49c"/>
+  <text x="347" y="322" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">4.80 µs</text>
+
+  <text x="28" y="348" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Node.js V8</text>
+  <rect x="148" y="336" width="176" height="16" rx="3" fill="#524d47"/>
+  <text x="332" y="348" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">2.48 µs</text>
+
+  <text x="28" y="374" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Python 3</text>
+  <rect x="148" y="362" width="200" height="16" rx="3" fill="#3a3531"/>
+  <text x="356" y="374" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">7.03 µs</text>
+
+  <!-- Panel 4: End-to-End Stdio Cold Start + 5-Frame LSP Session (ms, linear) -->
+  <text x="460" y="252" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700">4. End-to-End Stdio Cold Start + 5-Frame Session</text>
+  <text x="460" y="268" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="10.5">median wall ms (linear) · spawn → init → open → edit → shutdown → exit</text>
+
+  <text x="460" y="296" fill="#ff4157" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood Native</text>
+  <rect x="580" y="284" width="29" height="16" rx="3" fill="#ff4157"/>
+  <text x="617" y="296" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">4.9 ms</text>
+
+  <text x="460" y="322" fill="#6cd49c" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700">Blood WASM*</text>
+  <rect x="580" y="310" width="8" height="16" rx="3" fill="#6cd49c"/>
+  <text x="596" y="322" fill="#efede7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">0.23 ms</text>
+
+  <text x="460" y="348" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Node.js V8</text>
+  <rect x="580" y="336" width="178" height="16" rx="3" fill="#524d47"/>
+  <text x="766" y="348" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">29.9 ms</text>
+
+  <text x="460" y="374" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">Python 3</text>
+  <rect x="580" y="362" width="200" height="16" rx="3" fill="#3a3531"/>
+  <text x="788" y="374" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="11.5">33.6 ms</text>
+
+  <line x1="28" y1="398" x2="852" y2="398" stroke="#2a2725" stroke-width="1"/>
+  <text x="28" y="416" fill="#a6a29a" font-family="ui-monospace, Consolas, monospace" font-size="10">*Blood WASM cold start measures compile + instantiate + first initialize frame in-process (0 host imports). Full methodology in bench/README.md.</text>
+</svg>
