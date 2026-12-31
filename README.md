@@ -17,6 +17,15 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.9.1-c81634" alt="Release v0.9.1" /></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.28-c81634" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/mehdifanai/blood-lsp/actions/workflows/ci.yml"><img src="https://github.com/mehdifanai/blood-lsp/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/mehdifanai/blood-lsp/actions/workflows/blood-scan.yml"><img src="https://github.com/mehdifanai/blood-lsp/actions/workflows/blood-scan.yml/badge.svg?branch=main" alt="Blood Scan" /></a>
+  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=c81634" alt="Zero-import WASM" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141312" alt="MIT License" /></a>
+</p>
+
 ---
 
 ## What `blood-lsp` Provides
@@ -25,7 +34,7 @@
 - **Exact UTF-16 ↔ UTF-8 Incremental Document Sync (`TextDocument`, `utf16_pos_to_utf8_offset`, `utf8_offset_to_utf16_pos`, `apply_content_changes`)**: Converts LSP 3.17 `(line, character)` UTF-16 code units—including 4-byte astral emoji/math surrogate pairs (`🔥`, `🚀`, `𝄞` = 2 UTF-16 units) and `\r\n` / `\n` / `\r` line endings—to exact UTF-8 byte offsets without ever splitting multi-byte characters. Supports both full-text and sequential incremental ranged edits (`textDocumentSync: 2`).
 - **Typed LSP 3.17 Server Engine & Built-In Analyzer**: Handles `initialize`, `initialized`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didClose`, `textDocument/publishDiagnostics`, `textDocument/hover`, `textDocument/completion`, `textDocument/documentSymbol`, `textDocument/definition`, `$/cancelRequest`, `shutdown`, and `exit`. Ships a zero-dependency analyzer that flags unbalanced brackets (`Error`), `TODO`/`FIXME` markers (`Warning`), trailing whitespace (`Hint`), and extracts `fn`, `struct`, `enum`, `service`, `layer`, and `const` declarations.
 - **Compile-Time Algebraic Effects**: Separates protocol logic from host I/O via `service LspTransport`, `service AnalyzerCap`, and `service WorkspaceFsCap`, with ready-to-use `StdioLspTransport`, `InMemoryLspTransport`, `BloodSnippetAnalyzerCap`, and fail-closed `DeniedWorkspaceFsCap` layers.
-- **Zero-Import WebAssembly Build (`docs/blood_lsp.wasm`)**: Compiles cleanly to `wasm32-unknown-unknown` with **0 host imports** (`122.9 KiB` raw / `52.9 KiB` gzip / `43.7 KiB` brotli), exporting `lsp_dispatch` and `lsp_apply_edits`.
+- **Zero-Import WebAssembly Build (`blood_lsp.wasm`)**: Compiles cleanly to `wasm32-unknown-unknown` with **0 host imports** (`122.9 KiB` raw / `52.9 KiB` gzip / `43.7 KiB` brotli), exporting `lsp_dispatch` and `lsp_apply_edits`. Built fresh from source in CI/Pages and published on [GitHub Releases](https://github.com/mehdifanai/blood-lsp/releases).
 
 ## Quickstart
 
@@ -46,8 +55,8 @@ blood build --release --opt 3 --lto full -o lsp_server examples/lsp_server.blood
 ### Build & Verify the Zero-Import WASM Module
 
 ```bash
-blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_lsp.wasm
-node bench/verify_wasm.mjs docs/blood_lsp.wasm
+blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_lsp.wasm
+node bench/verify_wasm.mjs blood_lsp.wasm
 ```
 
 ## Benchmarks (Windows x64, `blood 0.0.28`)

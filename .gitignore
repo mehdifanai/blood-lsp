@@ -1,5 +1,7 @@
 target/
 .blood/
+.blood-db/
+*.wasm
 *.exe
 *.obj
 *.pdb

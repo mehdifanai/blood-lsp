@@ -32,7 +32,7 @@ Spawns the server process over OS stdin/stdout pipes and sends `initialize` → 
 | Node.js (`bench/peer_node.mjs --stdio`) | 29.90 ms | 29.21 ms | 6.1× slower |
 | Python 3 (`bench/peer_py.py --stdio`) | 33.62 ms | 32.24 ms | 6.8× slower |
 
-### 3. Zero-Import WASM Footprint (`docs/blood_lsp.wasm`)
+### 3. Zero-Import WASM Footprint (`blood_lsp.wasm`, built fresh in CI/Pages & published on Releases)
 
 | Metric | Value |
 |---|---:|
@@ -53,7 +53,7 @@ blood bench --samples 12
 
 # 2. Build release native stdio server & zero-import WASM module
 blood build --release --opt 3 --lto full -o bench/lsp_server_blood examples/lsp_server.blood
-blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_lsp.wasm
+blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_lsp.wasm
 
 # 3. Run full peer benchmark & regenerate docs/assets/benchmarks.svg
 node bench/run_all.mjs
