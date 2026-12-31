@@ -86,7 +86,7 @@ for (const line of bloodBenchRaw.split(/\r?\n/)) {
 
 // 2. Run WASM verification + benchmark
 const wasmReport = JSON.parse(
-  execFileSync(nodeBin, ["bench/verify_wasm.mjs", "docs/blood_lsp.wasm", "5000"], {
+  execFileSync(nodeBin, ["bench/verify_wasm.mjs", "blood_lsp.wasm", "5000"], {
     cwd: repoRoot,
     encoding: "utf8",
   })

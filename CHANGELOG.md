@@ -2,6 +2,14 @@
 
 All notable changes to `blood-lsp` are documented in this file.
 
+## [0.9.1] — 2026-12-31
+
+### Changed
+- Removed committed `docs/blood_lsp.wasm` from the repository tree and ignored `.blood-db/` and `*.wasm` in `.gitignore` so no compiled binaries live in the source tree.
+- Rebuilt and verified `blood_lsp.wasm` fresh from source during GitHub Pages deployment (`_site/blood_lsp.wasm`), CI (`$RUNNER_TEMP/blood_lsp_ci.wasm`), and Release builds.
+- Unified `.github/workflows/release.yml` into a SHA-pinned two-job release pipeline publishing `linux-x64`, `macos-arm64`, `blood_lsp.wasm`, and per-platform `SHA256SUMS` files directly to GitHub Releases.
+- Added standard status badges (`Release`, `Blood 0.0.28`, `CI`, `Blood Scan`, `WASM 0 host imports`, `MIT`) to `README.md` and updated build/prose references to `blood_lsp.wasm`.
+
 ## [0.9.0] — 2026-12-31
 
 ### Added

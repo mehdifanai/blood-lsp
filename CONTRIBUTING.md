@@ -14,8 +14,8 @@ Contributions are welcome via Pull Requests against `main`.
 blood check
 blood test
 blood build --release --opt 3 --lto full -o bench/lsp_server_blood examples/lsp_server.blood
-blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_lsp.wasm
-node bench/verify_wasm.mjs docs/blood_lsp.wasm
+blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_lsp.wasm
+node bench/verify_wasm.mjs blood_lsp.wasm
 ```
 
 ## Guidelines

@@ -3,7 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { performance } from "node:perf_hooks";
 
-const wasmPath = path.resolve(process.argv[2] || "docs/blood_lsp.wasm");
+const wasmPath = path.resolve(process.argv[2] || "blood_lsp.wasm");
 const iterations = Number(process.argv[3] || 5000);
 const wasmBytes = fs.readFileSync(wasmPath);
 const gzipBytes = zlib.gzipSync(wasmBytes, { level: 9 });

@@ -122,8 +122,3 @@ jobs:
           if (!out.includes('"id":3,"result":null')) throw new Error("missing shutdown ack");
           console.log("Native stdio LSP 3.17 smoke test passed");
           EOF
-      - name: Verify committed zero-import WASM exports & conformance
-        shell: bash
-        run: |
-          set -euo pipefail
-          node bench/verify_wasm.mjs docs/blood_lsp.wasm 1000
